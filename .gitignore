@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local dev / harness install artifacts
+.cursor/
+.playwright-mcp/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets and local config (operators keep these outside the repo)
+.env
+*.pem
+config.toml

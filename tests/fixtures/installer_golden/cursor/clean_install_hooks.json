@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "agent-memory hook session-start"
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "agent-memory hook user-prompt-submit"
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "agent-memory hook pre-tool-use"
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "agent-memory hook post-tool-use"
+      }
+    ],
+    "stop": [
+      {
+        "command": "agent-memory hook stop"
+      }
+    ]
+  }
+}

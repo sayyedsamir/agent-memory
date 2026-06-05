@@ -1,0 +1,17 @@
+{
+  "conversation_id": "cursor-sess-abc123",
+  "session_id": "cursor-sess-abc123",
+  "model": "composer-2",
+  "hook_event_name": "postToolUse",
+  "cursor_version": "3.4.17",
+  "workspace_roots": ["/Users/alice/projects/acme"],
+  "user_email": "alice@example.com",
+  "transcript_path": null,
+  "tool_name": "Edit",
+  "tool_input": {
+    "file": "src/auth.py"
+  },
+  "tool_response": {
+    "ok": true
+  }
+}

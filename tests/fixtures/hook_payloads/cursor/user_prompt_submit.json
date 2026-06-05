@@ -1,0 +1,11 @@
+{
+  "conversation_id": "cursor-sess-abc123",
+  "session_id": "cursor-sess-abc123",
+  "model": "composer-2",
+  "hook_event_name": "beforeSubmitPrompt",
+  "cursor_version": "3.4.17",
+  "workspace_roots": ["/Users/alice/projects/acme"],
+  "user_email": "alice@example.com",
+  "transcript_path": null,
+  "prompt": "How do I configure auth in this service?"
+}

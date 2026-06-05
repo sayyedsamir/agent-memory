@@ -1,0 +1,6 @@
+{
+  "session_id": "codex-sess-abc123",
+  "cwd": "/Users/alice/projects/acme",
+  "hook": "user_prompt",
+  "prompt": "How do I configure auth in this service?"
+}

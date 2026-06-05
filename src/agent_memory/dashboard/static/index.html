@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-memory dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧠</text></svg>">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>agent-memory</h1>
+      <span class="subtitle">local dashboard</span>
+    </div>
+    <div class="scope-controls">
+      <label>
+        Actor
+        <input id="scope-actor" type="text" placeholder="default from STS">
+      </label>
+      <label>
+        Project
+        <input id="scope-project" type="text" placeholder="default from git">
+      </label>
+      <button id="scope-apply" type="button">Apply scope</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" type="button">Overview</button>
+    <button class="tab" data-tab="memories" type="button">Memories</button>
+    <button class="tab" data-tab="sessions" type="button">Sessions</button>
+    <button class="tab" data-tab="config" type="button">Configuration</button>
+  </nav>
+
+  <main id="alert" class="alert hidden" role="alert"></main>
+
+  <main id="panel-overview" class="panel active">
+    <section class="card-grid">
+      <article class="card" id="overview-spool">
+        <h2>Spool</h2>
+        <dl class="stats"></dl>
+      </article>
+      <article class="card" id="overview-agentcore">
+        <h2>AgentCore</h2>
+        <dl class="stats"></dl>
+      </article>
+      <article class="card" id="overview-scope">
+        <h2>Active scope</h2>
+        <dl class="stats"></dl>
+      </article>
+    </section>
+    <section class="card" id="overview-dead-letter">
+      <h2>Dead-letter queue</h2>
+      <p class="hint">Spool entries that failed to ship after 24 hours.</p>
+      <div class="table-wrap"><table><thead><tr>
+        <th>Event</th><th>Stream</th><th>Session</th><th>Attempts</th><th>Error</th><th>Dead-lettered</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+    <section class="card" id="overview-injection">
+      <h2>SessionStart injection preview</h2>
+      <pre class="code-block"></pre>
+    </section>
+  </main>
+
+  <main id="panel-memories" class="panel">
+    <div class="toolbar">
+      <div class="kind-tabs">
+        <button class="kind active" data-kind="profile" type="button">Profile</button>
+        <button class="kind" data-kind="semantic" type="button">Semantic</button>
+        <button class="kind" data-kind="summary" type="button">Summary</button>
+        <button class="kind" data-kind="pins" type="button">Pinned</button>
+      </div>
+      <form id="memory-search" class="inline-form">
+        <input id="memory-query" type="search" placeholder="Semantic search…">
+        <button type="submit">Search</button>
+      </form>
+      <button id="memory-refresh" type="button">Refresh</button>
+    </div>
+    <section class="card">
+      <form id="pin-form" class="pin-form">
+        <h3>Pin new memory</h3>
+        <textarea id="pin-content" rows="3" placeholder="Remember this…" required></textarea>
+        <div class="form-row">
+          <input id="pin-tags" type="text" placeholder="tags (comma-separated)">
+          <select id="pin-scope">
+            <option value="actor">Actor scope</option>
+            <option value="project">Project scope</option>
+          </select>
+          <button type="submit">Pin</button>
+        </div>
+      </form>
+    </section>
+    <section class="card">
+      <div class="table-wrap"><table id="memories-table"><thead><tr>
+        <th>ID</th><th>Content</th><th>Actions</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+  </main>
+
+  <main id="panel-sessions" class="panel">
+    <div class="toolbar">
+      <label>
+        Since
+        <select id="audit-since">
+          <option value="">All</option>
+          <option value="24h" selected>24h</option>
+          <option value="7d">7d</option>
+          <option value="30d">30d</option>
+        </select>
+      </label>
+      <label class="checkbox-label">
+        <input id="audit-hide-noise" type="checkbox" checked>
+        Hide hook-only fragments
+      </label>
+      <span id="session-count" class="hint"></span>
+      <button id="sessions-refresh" type="button">Refresh</button>
+    </div>
+    <div class="split">
+      <section class="card sessions-list">
+        <h2>Sessions</h2>
+        <ul id="session-list"></ul>
+      </section>
+      <section class="card session-detail">
+        <div class="session-detail-header">
+          <h2 id="session-title">Select a session</h2>
+          <button id="session-export" type="button" disabled>Export JSON</button>
+        </div>
+        <ol id="session-timeline" class="timeline"></ol>
+      </section>
+    </div>
+  </main>
+
+  <main id="panel-config" class="panel">
+    <section class="card" id="config-details">
+      <h2>Configuration</h2>
+      <dl class="stats"></dl>
+    </section>
+    <section class="card" id="config-harnesses">
+      <h2>Harness wiring (current project)</h2>
+      <div class="table-wrap"><table><thead><tr>
+        <th>Harness</th><th>On PATH</th><th>Installed in project</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+  </main>
+
+  <dialog id="edit-dialog">
+    <form method="dialog" id="edit-form">
+      <h3>Edit memory</h3>
+      <input type="hidden" id="edit-memory-id">
+      <textarea id="edit-content" rows="6" required></textarea>
+      <menu>
+        <button value="cancel" type="reset">Cancel</button>
+        <button value="save" type="submit">Save</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

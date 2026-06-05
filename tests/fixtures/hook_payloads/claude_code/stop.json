@@ -1,0 +1,7 @@
+{
+  "session_id": "claude-code-sess-abc123",
+  "transcript_path": "/tmp/transcript.json",
+  "cwd": "/Users/alice/projects/acme",
+  "hook_event_name": "Stop",
+  "stop_hook_active": true
+}

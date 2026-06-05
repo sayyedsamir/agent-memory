@@ -1,0 +1,12 @@
+{
+  "session_id": "codex-sess-abc123",
+  "cwd": "/Users/alice/projects/acme",
+  "hook": "post_tool",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "rg --line-number 'TODO' src/"
+  },
+  "tool_response": {
+    "stdout": "src/auth.py:42:# TODO: refresh tokens\n"
+  }
+}

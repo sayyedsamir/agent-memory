@@ -1,0 +1,9 @@
+{
+  "session_id": "codex-sess-abc123",
+  "cwd": "/Users/alice/projects/acme",
+  "hook": "pre_tool",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "rg --line-number 'TODO' src/"
+  }
+}

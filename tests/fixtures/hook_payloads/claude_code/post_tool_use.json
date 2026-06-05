@@ -1,0 +1,15 @@
+{
+  "session_id": "claude-code-sess-abc123",
+  "transcript_path": "/tmp/transcript.json",
+  "cwd": "/Users/alice/projects/acme",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "rg --line-number 'TODO' src/"
+  },
+  "tool_response": {
+    "stdout": "src/auth.py:42:# TODO: refresh tokens\nsrc/billing.py:7:# TODO: handle refunds\n",
+    "stderr": "",
+    "interrupted": false
+  }
+}

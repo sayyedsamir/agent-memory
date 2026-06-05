@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-memory": {
+      "type": "stdio",
+      "command": "agent-memory",
+      "args": [
+        "mcp-server"
+      ]
+    }
+  }
+}

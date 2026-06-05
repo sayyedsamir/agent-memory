@@ -1,0 +1,13 @@
+{
+  "conversation_id": "cursor-sess-abc123",
+  "generation_id": "",
+  "model": "composer-2",
+  "is_background_agent": false,
+  "composer_mode": "agent",
+  "session_id": "cursor-sess-abc123",
+  "hook_event_name": "sessionStart",
+  "cursor_version": "3.4.17",
+  "workspace_roots": ["/Users/alice/projects/acme"],
+  "user_email": "alice@example.com",
+  "transcript_path": null
+}
