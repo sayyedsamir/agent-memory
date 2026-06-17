@@ -1,6 +1,8 @@
 # CONTEXT
 
-Persistent memory adapter for AI coding agents. Records sessions via hooks, queries memories via MCP, injects memories into agent context. Storage and extraction are delegated to a backend (AWS Bedrock AgentCore Memory in production; mem0 in demo).
+Persistent memory adapter for AI coding agents. Records sessions via hooks, queries memories via MCP, injects memories into agent context.
+
+> **BACKEND CHANGE (branch `feat/postgres-backend`, ADR-0005):** storage and embedding are no longer delegated to AgentCore. They are owned by a **backend memory service** (`agent-memory server`) on Postgres + pgvector, which the adapter talks to over HTTP (`MemoryServiceClient`). The service holds the embedding-gateway key and does all embedding; clients send text. Distillation stays **client-side** (it shells out to the harness's own model at session end). The glossary below is still accurate for hooks, MCP tools, tenancy, redaction, spool, and injection. The AgentCore-specific terms (**Driver**, **Memory ARN**, **Strategy**, STS identity) are superseded — see ADR-0005 and the README for the mapping: memory `type` ∈ preference/semantic/summary replaces strategies; `actor_id` comes from the git identity; the `events` + `memories` tables replace the audit/extraction streams; the adapter reaches them via `service_url` (`AGENT_MEMORY_SERVICE_URL`).
 
 ## Glossary
 
@@ -8,7 +10,7 @@ Persistent memory adapter for AI coding agents. Records sessions via hooks, quer
 
 **Hook** — A shell-invoked lifecycle event handler (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`). Runs *outside* the harness's model session. Deterministic — fires regardless of model judgment. Hooks are the primary write path and the primary auto-injection path.
 
-**MCP tool** — A tool the agent's LLM can consciously call mid-task. Five tools exposed: `search_memory` (semantic search), `pin_memory` (explicit "remember this"), `update_memory` (correct a stale memory), `delete_memory` (explicit forget), `profile_summary` (read-only digest of stable preferences). Recording and auto-retrieval are *not* MCP tools — they belong to hooks.
+**MCP tool** — A tool the agent's LLM can consciously call mid-task. Five tools exposed: `search_memory` (semantic search), `pin_memory` (explicit "remember this"), `update_memory` (correct a stale memory), `delete_memory` (explicit forget), `profile_summary` (read-only digest of stable preferences). Recording and auto-retrieval are *not* MCP tools — they belong to hooks. **Two transports, one surface:** these same five tools are also exposed as **CLI subcommands** (`agent-memory search-memory`, `pin-memory`, `update-memory`, `delete-memory`, `profile-summary`) for harnesses where MCP is unavailable (e.g. Cursor with org-disabled MCP). Both transports delegate to one shared `dispatch_tool`, so semantics never drift; the Cursor installer writes an always-applied rule telling the agent to prefer native MCP tools when present and fall back to the CLI otherwise (see ADR-0006).
 
 **Adapter** — This project. A transport-only layer between harnesses and a memory backend. Owns hooks, MCP tools, tenancy, the canonical event schema, and the redaction layer. Does *not* own storage or extraction.
 
@@ -40,9 +42,9 @@ Persistent memory adapter for AI coding agents. Records sessions via hooks, quer
 
 ## Architectural commitments
 
-1. **Dual integration**: hooks (deterministic write/inject) + MCP (agent-driven query/curate).
+1. **Dual integration**: hooks (deterministic write/inject) + agent-driven tools for query/curate. The tool surface has two transports — MCP where enabled, a CLI + Cursor rule where MCP is disabled (ADR-0006).
 2. **Adapter is transport-only**: extraction lives at the backend (AgentCore strategies / mem0 internals). The adapter does not own a knowledge graph or a dream phase.
 3. **AgentCore-shaped driver interface**: events, actors, sessions, namespaces. mem0 driver maps to this via metadata-encoded namespaces.
 4. **Tenancy**: `actor + project + session` per call. Org boundary = backend resource binding.
 5. **Split write path**: full-fidelity audit + balanced extraction stream.
-6. **Dual injection**: `SessionStart` (profile) + `UserPromptSubmit` (topical), plus MCP `search_memory` for explicit agent-driven pulls.
+6. **Dual injection**: `SessionStart` (profile) + `UserPromptSubmit` (topical), plus the agent-driven tool surface (`search_memory` etc.) for explicit pulls — reachable over MCP or, where MCP is disabled, the CLI.

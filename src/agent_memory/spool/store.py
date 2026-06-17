@@ -19,12 +19,13 @@ records the loss event itself.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 from agent_memory.events import CanonicalEvent
 
@@ -32,7 +33,9 @@ from agent_memory.events import CanonicalEvent
 log = logging.getLogger(__name__)
 
 
-Stream = Literal["audit", "extraction"]
+# audit / extraction rows carry a serialized CanonicalEvent; memory_write rows
+# carry a distilled-candidate dict (see drainer._ship_memory_write).
+Stream = Literal["audit", "extraction", "memory_write"]
 
 
 def default_spool_path() -> Path:
@@ -44,10 +47,20 @@ def default_spool_path() -> Path:
 class SpoolEntry:
     event_id: str
     stream: Stream
-    event: CanonicalEvent
+    event_json: str
     created_at: datetime
     next_attempt_at: datetime
     attempt_count: int
+
+    @property
+    def event(self) -> CanonicalEvent:
+        """Parse the blob as a CanonicalEvent (audit/extraction streams)."""
+        return CanonicalEvent.model_validate_json(self.event_json)
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        """Parse the blob as a raw dict (memory_write stream)."""
+        return json.loads(self.event_json)
 
 
 @dataclass(frozen=True)
@@ -62,11 +75,19 @@ class SpoolStats:
 class DeadLetterEntry:
     event_id: str
     stream: Stream
-    event: CanonicalEvent
+    event_json: str
     created_at: datetime
     dead_letter_at: datetime
     attempt_count: int
     last_error: str | None
+
+    @property
+    def event(self) -> CanonicalEvent:
+        return CanonicalEvent.model_validate_json(self.event_json)
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        return json.loads(self.event_json)
 
 
 _SCHEMA = """
@@ -114,8 +135,25 @@ class SpoolStore:
 
     def append(self, *, event: CanonicalEvent, stream: Stream,
                now: datetime | None = None) -> bool:
-        """Append a pending entry. Returns True if a new row was inserted,
-        False if a row with this `(event_id, stream)` already existed."""
+        """Append a CanonicalEvent (audit/extraction). Returns True if a new row
+        was inserted, False if `(event_id, stream)` already existed."""
+        return self._append_row(
+            str(event.event_id), stream, event.model_dump_json(), now=now
+        )
+
+    def append_payload(self, *, payload_id: str, stream: Stream,
+                       payload: dict[str, Any], now: datetime | None = None) -> bool:
+        """Append an arbitrary JSON payload (memory_write stream).
+
+        `payload_id` is the spool dedup key for `(payload_id, stream)` — use a
+        stable id (e.g. content-hash) so re-enqueuing the same candidate is a
+        no-op."""
+        return self._append_row(
+            payload_id, stream, json.dumps(payload, default=str), now=now
+        )
+
+    def _append_row(self, event_id: str, stream: Stream, event_json: str,
+                    *, now: datetime | None = None) -> bool:
         ts = (now or datetime.now(timezone.utc)).isoformat()
         cur = self._conn.execute(
             """
@@ -123,7 +161,7 @@ class SpoolStore:
                 (event_id, stream, event_json, created_at, next_attempt_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (str(event.event_id), stream, event.model_dump_json(), ts, ts),
+            (event_id, stream, event_json, ts, ts),
         )
         return cur.rowcount > 0
 
@@ -208,13 +246,46 @@ class SpoolStore:
                 SpoolEntry(
                     event_id=event_id,
                     stream=stream,
-                    event=CanonicalEvent.model_validate_json(event_json),
+                    event_json=event_json,
                     created_at=datetime.fromisoformat(created_at),
                     next_attempt_at=datetime.fromisoformat(next_at),
                     attempt_count=attempts,
                 )
             )
         return out
+
+    def list_by_session(self, *, stream: Stream, session_id: str) -> list[SpoolEntry]:
+        """Return unacked, non-dead-lettered entries for one session+stream,
+        oldest first, ignoring `next_attempt_at`.
+
+        Used by the Stop-time `distill` pass to read a session's extraction
+        turns. Filters on the `session_id` field inside the serialized
+        CanonicalEvent via SQLite's json_extract.
+        """
+        cur = self._conn.execute(
+            """
+            SELECT event_id, stream, event_json, created_at,
+                   next_attempt_at, attempt_count
+            FROM events
+            WHERE stream = ?
+              AND ack_at IS NULL
+              AND dead_letter_at IS NULL
+              AND json_extract(event_json, '$.session_id') = ?
+            ORDER BY created_at ASC
+            """,
+            (stream, str(session_id)),
+        )
+        return [
+            SpoolEntry(
+                event_id=event_id,
+                stream=stream_,
+                event_json=event_json,
+                created_at=datetime.fromisoformat(created_at),
+                next_attempt_at=datetime.fromisoformat(next_at),
+                attempt_count=attempts,
+            )
+            for event_id, stream_, event_json, created_at, next_at, attempts in cur
+        ]
 
     def list_dead_lettered(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Return dead-lettered spool entries, most recent first."""
@@ -243,7 +314,7 @@ class SpoolStore:
                 DeadLetterEntry(
                     event_id=event_id,
                     stream=stream,  # type: ignore[arg-type]
-                    event=CanonicalEvent.model_validate_json(event_json),
+                    event_json=event_json,
                     created_at=datetime.fromisoformat(created_at),
                     dead_letter_at=datetime.fromisoformat(dead_letter_at),
                     attempt_count=attempts,

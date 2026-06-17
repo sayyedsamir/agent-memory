@@ -1,0 +1,30 @@
+---
+description: Long-term memory tools (agent-memory)
+alwaysApply: true
+---
+
+# Memory tools
+
+This project has a persistent memory store. Recording past sessions and
+injecting relevant context happen automatically via hooks — you do not call
+those. The tools below are for *deliberate* recall and curation.
+
+**Transport:** If native `agent-memory` MCP tools are available, prefer them.
+Otherwise run the `agent-memory` CLI from the shell (it is on PATH wherever the
+hooks run). Each command prints one JSON line to stdout.
+
+**At the start of every task, proactively pull memory:**
+- `agent-memory profile-summary` — the user's stable preferences/conventions.
+- `agent-memory search-memory "<topic>" [--top-k=5]` — prior context on what
+  you're about to work on. Search before assuming; the user expects you to
+  remember earlier decisions.
+
+**Curate when it matters:**
+- `agent-memory pin-memory "<durable fact>" [--scope=actor|project] [--tag=T]`
+  when the user states a lasting preference or project convention
+  (`--scope=project` for this codebase, `actor` for cross-project).
+- `agent-memory update-memory <id> [--content=...] [--tag=T]` to correct a stale
+  memory (prefer this over deleting).
+- `agent-memory delete-memory <id>` only to remove something clearly wrong.
+
+Secrets are redacted automatically before storage; never paste credentials.

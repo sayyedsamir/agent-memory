@@ -21,8 +21,7 @@ from agent_memory.tenancy import (
 
 def _config(**overrides) -> Config:
     base = dict(
-        memory_arn="arn:aws:bedrock-agentcore:us-west-2:123456789012:memory/abc123",
-        aws_region="us-west-2",
+        database_url="postgresql://localhost/agent_memory",
         actor_id=None,
         project_id=None,
         trusted_impersonators=[],

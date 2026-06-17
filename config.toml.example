@@ -1,0 +1,58 @@
+# agent-memory configuration — copy to ~/.config/agent-memory/config.toml
+# (or keep it anywhere and point AGENT_MEMORY_CONFIG at it), then edit.
+#
+# One file serves both roles. On a single dev machine running both, keep
+# everything here:
+#   CLIENT (hooks, drainer, MCP/CLI tools, dashboard) -> needs `service_url`
+#   SERVER (`agent-memory server`)                     -> needs `database_url` + [embedding]
+#
+# SECRETS ARE NOT STORED IN THIS FILE. The embedding/gateway API key is read
+# from an environment variable named below ([embedding].api_key_env). Set it in
+# your shell — for the default LiteLLM / OpenAI-compatible gateway:
+#   export OPENAI_API_KEY=sk-...
+#   export OPENAI_BASE_URL=https://your-litellm-proxy/v1
+# Env vars DATABASE_URL / AGENT_MEMORY_SERVICE_URL / AGENT_MEMORY_SERVICE_TOKEN
+# override their TOML values below (so the temporary test stack swaps for the
+# real dev environment with no code change).
+
+# --- Client -----------------------------------------------------------------
+
+# Where the memory service lives. Env AGENT_MEMORY_SERVICE_URL overrides this.
+service_url = "http://127.0.0.1:7000"
+
+# Optional bearer token, if the service requires auth. Prefer the env var
+# AGENT_MEMORY_SERVICE_TOKEN over committing a token to a file.
+# service_token = "..."
+
+# Optional identity. When omitted, actor_id is derived from `git config
+# user.email` (else user.name), and project_id from the git remote (else cwd).
+# actor_id = "alice@example.com"
+# project_id = "acme/repo"
+
+# --- Server -----------------------------------------------------------------
+
+# Postgres DSN. Env DATABASE_URL overrides this. Used by `agent-memory server`
+# and `agent-memory migrate`.
+database_url = "postgresql://agent_memory:agent_memory@localhost:5432/agent_memory"
+
+# The embedding model, reached through a LiteLLM / OpenAI-compatible gateway.
+# The API KEY itself is never written here — only the NAME of the env var that
+# holds it. `base_url` falls back to $OPENAI_BASE_URL when omitted.
+[embedding]
+model = "oia-text-embedding-3-small"   # must exist on your gateway
+dims = 1536                            # must match the model's output dimension
+api_key_env = "OPENAI_API_KEY"         # env var that holds the gateway key
+# base_url = "https://your-litellm-proxy/v1"   # else $OPENAI_BASE_URL
+# timeout_seconds = 10.0
+
+# Distillation runs CLIENT-SIDE at session end. The detected harness's own model
+# is tried first (the `claude` / `cursor-agent` CLI); `gateway` is the headless
+# fallback and reuses the [embedding] key + base_url above.
+[reasoning]
+provider_chain = ["claude", "cursor-agent", "gateway"]
+# timeout_seconds = 60.0
+
+[reasoning.models]
+claude = "haiku"
+"cursor-agent" = "composer-2.5-fast"
+gateway = "claude-haiku-4-5-20251001"

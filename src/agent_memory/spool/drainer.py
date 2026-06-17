@@ -1,8 +1,17 @@
-"""Background drainer that ships spooled events to AgentCore.
+"""Background drainer: spool → Postgres.
 
-One process per machine. Wakes every `poll_interval` seconds, drains a batch,
-sleeps, repeats. Pure pull architecture — no signaling between hooks and the
-drainer; SQLite WAL is the queue.
+One process per machine. Wakes every `poll_interval`, drains a batch, sleeps,
+repeats. Pure pull architecture — SQLite WAL is the queue.
+
+Two spool streams are drained here, both via the memory service over HTTP:
+  - **audit**        → POST the rows to the service `events` table.
+  - **memory_write** → POST each distilled candidate's text; the service embeds
+                       it and upserts into `memories`.
+
+The **extraction** stream is NOT drained here: the Stop-time `distill` pass
+consumes it (reads the session's turns, calls the harness model, enqueues
+`memory_write` rows) and acks it. Extraction rows the drainer happens to see in
+a pending batch are simply skipped.
 """
 
 from __future__ import annotations
@@ -12,11 +21,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from agent_memory.backend.agentcore import AgentCoreClient
-from agent_memory.extraction import (
-    synthesize_extraction_payload,
-    to_audit_record,
-)
+from agent_memory.extraction import event_row_from_canonical
 from agent_memory.spool.store import SpoolEntry, SpoolStore
 
 
@@ -36,7 +41,7 @@ class Drainer:
     def __init__(
         self,
         store: SpoolStore,
-        client: AgentCoreClient,
+        client: Any,  # MemoryServiceClient
         *,
         batch_size: int = DEFAULT_BATCH_SIZE,
         max_backoff: float = DEFAULT_MAX_BACKOFF,
@@ -65,14 +70,12 @@ class Drainer:
             sleep_fn(poll_interval)
 
     def drain_until_empty(self, *, max_cycles: int = 1000) -> int:
-        """Run cycles until no pending entries remain or `max_cycles` is hit.
+        """Run cycles until no entries ship or `max_cycles` is hit.
         Used by `agent-memory drain` (ops command)."""
         total = 0
         for _ in range(max_cycles):
             shipped = self.run_once()
             if shipped == 0:
-                # No pending entries due now; either empty or all retrying
-                # later. Either way we're done for this drain call.
                 return total
             total += shipped
         return total
@@ -84,7 +87,7 @@ class Drainer:
           1. Sweep stale entries to dead-letter.
           2. Periodically vacuum acked rows.
           3. Read up to batch_size pending entries.
-          4. Group by stream, ship each group, ack on success.
+          4. Ship audit (batch insert) and memory_write (embed + upsert).
         """
         now_dt = now or datetime.now(timezone.utc)
         self._store.dead_letter_after(self._dead_letter_after, now=now_dt)
@@ -95,24 +98,25 @@ class Drainer:
             return 0
 
         audit_entries = [e for e in pending if e.stream == "audit"]
-        ext_entries = [e for e in pending if e.stream == "extraction"]
+        memory_entries = [e for e in pending if e.stream == "memory_write"]
+        # extraction entries are intentionally left for the distill pass.
 
         shipped = 0
         if audit_entries:
             shipped += self._ship_audit(audit_entries, now=now_dt)
-        for entry in ext_entries:
-            shipped += self._ship_extraction(entry, now=now_dt)
+        if memory_entries:
+            shipped += self._ship_memory_write(memory_entries, now=now_dt)
         return shipped
 
     # --- ship paths --------------------------------------------------------
 
     def _ship_audit(self, entries: list[SpoolEntry], *, now: datetime) -> int:
-        records = [to_audit_record(e.event) for e in entries]
+        rows = [event_row_from_canonical(e.event) for e in entries]
         try:
-            response = self._client.batch_create_memory_records(records)
+            self._client.insert_events(rows)
         except Exception as exc:
             log.warning(
-                "agent-memory drainer: audit batch (%d records) failed: %s",
+                "agent-memory drainer: audit insert (%d rows) failed: %s",
                 len(entries), exc,
             )
             self._store.record_failure(
@@ -122,61 +126,43 @@ class Drainer:
                 now=now,
             )
             return 0
-
-        # AgentCore returns 200 OK even when individual records fail validation.
-        # The response carries a `failedRecords` array — silent acks here would
-        # let bad records age into dead-letter without anyone noticing.
-        failed = response.get("failedRecords") or []
-        if failed:
-            failed_ids = {f.get("requestIdentifier") for f in failed}
-            failed_entries = [e for e in entries if e.event_id in failed_ids]
-            ok_entries = [e for e in entries if e.event_id not in failed_ids]
-            for f in failed:
-                log.warning(
-                    "agent-memory drainer: audit record %s rejected: %s",
-                    f.get("requestIdentifier"),
-                    f.get("errorMessage") or f.get("errorCode") or f,
-                )
-            if ok_entries:
-                self._store.ack(ok_entries, now=now)
-            if failed_entries:
-                error_msg = "; ".join(
-                    f"{f.get('requestIdentifier')}: {f.get('errorMessage') or f.get('errorCode')}"
-                    for f in failed
-                )
-                self._store.record_failure(
-                    failed_entries,
-                    error=error_msg[:1000],
-                    backoff_seconds=self._backoff_for(failed_entries[0].attempt_count),
-                    now=now,
-                )
-            return len(ok_entries)
-
+        # insert is idempotent (ON CONFLICT DO NOTHING) — ack the whole batch.
         self._store.ack(entries, now=now)
         return len(entries)
 
-    def _ship_extraction(self, entry: SpoolEntry, *, now: datetime) -> int:
-        payload = synthesize_extraction_payload(entry.event)
-        try:
-            self._client.create_event(
-                entry.event,
-                payload,
-                client_token=str(entry.event.event_id),
-            )
-        except Exception as exc:
-            log.warning(
-                "agent-memory drainer: extraction event %s failed: %s",
-                entry.event_id, exc,
-            )
-            self._store.record_failure(
-                [entry],
-                error=repr(exc),
-                backoff_seconds=self._backoff_for(entry.attempt_count),
-                now=now,
-            )
-            return 0
-        self._store.ack([entry], now=now)
-        return 1
+    def _ship_memory_write(self, entries: list[SpoolEntry], *, now: datetime) -> int:
+        """POST each candidate's text to the service, which embeds + upserts.
+
+        Acked only on success, so a failed POST just retries with backoff.
+        """
+        shipped = 0
+        for entry in entries:
+            cand = entry.payload
+            try:
+                self._client.upsert_memory(
+                    actor_id=cand["actor_id"],
+                    type=cand["type"],
+                    content=cand["content"],
+                    project_id=cand.get("project_id"),
+                    metadata=cand.get("metadata"),
+                    source=cand.get("source"),
+                    pinned=bool(cand.get("pinned", False)),
+                )
+            except Exception as exc:
+                log.warning(
+                    "agent-memory drainer: memory upsert %s failed: %s",
+                    entry.event_id, exc,
+                )
+                self._store.record_failure(
+                    [entry],
+                    error=repr(exc),
+                    backoff_seconds=self._backoff_for(entry.attempt_count),
+                    now=now,
+                )
+                continue
+            self._store.ack([entry], now=now)
+            shipped += 1
+        return shipped
 
     # --- helpers -----------------------------------------------------------
 

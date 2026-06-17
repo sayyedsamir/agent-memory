@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
-
-from agent_memory.backend.agentcore import MemoryRecord
-from agent_memory.events import CanonicalEvent
 
 # Single hook-only audit rows (orphaned pre/post tool) add noise to session lists.
 _HOOK_ONLY_TYPES = frozenset({"pre_tool", "post_tool"})
@@ -40,81 +35,40 @@ class SessionSummary:
     is_noise: bool
 
 
-def _unwrap_metadata_value(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    for key in ("stringValue", "numberValue", "dateTimeValue"):
-        if key in value:
-            return value[key]
-    if "stringListValue" in value:
-        return value["stringListValue"]
-    return value
+def parse_audit_record(row: dict[str, Any]) -> AuditEventView:
+    """Turn a Postgres `events` row dict into a dashboard-friendly event view.
 
+    Rows come from `PostgresClient.query_events`: keys event_id, actor_id,
+    project_id, session_id, event_type, event_ts, payload, metadata.
+    """
+    payload = row.get("payload") or {}
+    metadata = row.get("metadata") or {}
+    event_type = str(row.get("event_type") or "unknown")
+    session_id = str(row.get("session_id") or "")
+    event_id = str(row.get("event_id")) if row.get("event_id") else None
 
-def _metadata_dict(raw: dict[str, Any]) -> dict[str, Any]:
-    return {k: _unwrap_metadata_value(v) for k, v in raw.items()}
+    ts = row.get("event_ts")
+    if isinstance(ts, datetime):
+        timestamp: str | None = ts.isoformat()
+    else:
+        timestamp = str(ts) if ts else None
 
-
-def parse_audit_record(record: MemoryRecord) -> AuditEventView:
-    """Turn an audit MemoryRecord into a dashboard-friendly event view."""
-    metadata = _metadata_dict(record.metadata or {})
-    truncated = bool(metadata.get("truncated"))
-    event_type = str(metadata.get("event_type") or "unknown")
-    session_id = str(metadata.get("derived_from_session_id") or "")
     harness = metadata.get("harness")
     if harness is not None:
         harness = str(harness)
 
-    payload: dict[str, Any] | None = None
-    event_id: str | None = None
-    timestamp: str | None = None
-
-    text = record.text or ""
-    if text.strip().startswith("{"):
-        try:
-            event = CanonicalEvent.model_validate_json(text)
-            event_type = event.event_type
-            session_id = session_id or str(event.session_id)
-            event_id = str(event.event_id)
-            timestamp = event.timestamp.isoformat()
-            payload = event.payload
-            if not harness and event.metadata.get("harness"):
-                harness = str(event.metadata["harness"])
-        except (json.JSONDecodeError, ValueError):
-            pass
-
-    if not timestamp and record.created_at is not None:
-        if isinstance(record.created_at, datetime):
-            timestamp = record.created_at.isoformat()
-        else:
-            timestamp = str(record.created_at)
-
-    if not session_id:
-        session_id = _session_from_namespace(record.namespaces)
-
-    summary = _event_summary(event_type, payload, text)
+    summary = _event_summary(event_type, payload, "")
     return AuditEventView(
-        memory_id=record.record_id,
+        memory_id=event_id or "",
         event_id=event_id,
         session_id=session_id or "unknown",
         event_type=event_type,
         timestamp=timestamp,
         harness=harness,
         summary=summary,
-        payload=payload,
-        raw_truncated=truncated,
+        payload=payload if isinstance(payload, dict) else None,
+        raw_truncated=False,
     )
-
-
-def _session_from_namespace(namespaces: list[str]) -> str:
-    """Extract session UUID from `/audit/{actor}/{project}/{session}/`."""
-    for ns in namespaces:
-        parts = ns.rstrip("/").split("/")
-        if len(parts) >= 2 and parts[1] == "audit":
-            tail = parts[-1]
-            if re.fullmatch(r"[0-9a-fA-F-]{36}", tail or ""):
-                return tail
-    return ""
 
 
 def _event_summary(

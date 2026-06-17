@@ -97,16 +97,17 @@ def test_filtered_events_skip_extraction_entry(
     assert len(streams["audit"]) == 1
 
 
-def test_hook_does_not_call_agentcore_directly(
-    fake_boto_client: MagicMock, write_config: Path,
-) -> None:
-    """Slice 09: hook write path is spool-only. AgentCore round-trips happen
-    in the drainer, not the hook."""
-    with patch("agent_memory.backend.agentcore.boto3.client", return_value=fake_boto_client):
-        _run_hook("user_prompt_submit")
-
-    fake_boto_client.batch_create_memory_records.assert_not_called()
-    fake_boto_client.create_event.assert_not_called()
+def test_record_only_hook_does_not_touch_backend(write_config: Path) -> None:
+    """The hook write path is spool-only — a record-only hook (pre_tool_use)
+    must never construct a Postgres client. Backend writes happen in the
+    drainer, not the hook."""
+    with patch(
+        "agent_memory.backend.postgres.PostgresClient.from_config",
+        side_effect=AssertionError("hook must not build a backend client"),
+    ):
+        rc = _run_hook("pre_tool_use")
+    assert rc == 0
+    assert len(_read_spool_streams()["audit"]) == 1
 
 
 # --- normalisation: Cursor workspace_roots → canonical cwd ---------------
@@ -241,9 +242,7 @@ def test_missing_config_returns_2(
 # --- per-event payload assertions -----------------------------------------
 
 
-def _run_hook_capture_event(
-    module_name: str, fake_boto_client: MagicMock, write_config: Path
-) -> dict:
+def _run_hook_capture_event(module_name: str, write_config: Path) -> dict:
     """Run the hook and return its canonical event by reading the spool."""
     rc = _run_hook(module_name)
     assert rc == 0
@@ -253,45 +252,37 @@ def _run_hook_capture_event(
     return json.loads(streams["audit"][0].event.model_dump_json())
 
 
-def test_user_prompt_submit_propagates_prompt(
-    fake_boto_client: MagicMock, write_config: Path
-) -> None:
-    event = _run_hook_capture_event("user_prompt_submit", fake_boto_client, write_config)
+def test_user_prompt_submit_propagates_prompt(write_config: Path) -> None:
+    event = _run_hook_capture_event("user_prompt_submit", write_config)
     assert event["event_type"] == "user_prompt"
     assert event["payload"]["prompt"] == "How do I configure auth in this service?"
     assert event["payload"]["harness_session_id"] == "claude-code-sess-abc123"
     assert event["payload"]["cwd"] == "/Users/alice/projects/acme"
 
 
-def test_session_start_propagates_source(
-    fake_boto_client: MagicMock, write_config: Path
-) -> None:
-    event = _run_hook_capture_event("session_start", fake_boto_client, write_config)
+def test_session_start_propagates_source(write_config: Path) -> None:
+    event = _run_hook_capture_event("session_start", write_config)
     assert event["event_type"] == "session_start"
     assert event["payload"]["source"] == "startup"
     assert event["payload"]["harness_session_id"] == "claude-code-sess-abc123"
 
 
-def test_pre_tool_use_propagates_tool_name_and_input(
-    fake_boto_client: MagicMock, write_config: Path
-) -> None:
-    event = _run_hook_capture_event("pre_tool_use", fake_boto_client, write_config)
+def test_pre_tool_use_propagates_tool_name_and_input(write_config: Path) -> None:
+    event = _run_hook_capture_event("pre_tool_use", write_config)
     assert event["event_type"] == "pre_tool"
     assert event["payload"]["tool_name"] == "Bash"
     assert "TODO" in event["payload"]["tool_input"]["command"]
 
 
-def test_post_tool_use_propagates_tool_response(
-    fake_boto_client: MagicMock, write_config: Path
-) -> None:
-    event = _run_hook_capture_event("post_tool_use", fake_boto_client, write_config)
+def test_post_tool_use_propagates_tool_response(write_config: Path) -> None:
+    event = _run_hook_capture_event("post_tool_use", write_config)
     assert event["event_type"] == "post_tool"
     assert event["payload"]["tool_name"] == "Bash"
     assert "auth.py" in event["payload"]["tool_response"]["stdout"]
 
 
-def test_stop_event(fake_boto_client: MagicMock, write_config: Path) -> None:
-    event = _run_hook_capture_event("stop", fake_boto_client, write_config)
+def test_stop_event(write_config: Path) -> None:
+    event = _run_hook_capture_event("stop", write_config)
     assert event["event_type"] == "stop"
     assert event["payload"]["stop_hook_active"] is True
 

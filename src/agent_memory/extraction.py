@@ -101,6 +101,27 @@ def _safe_json(v: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def event_row_from_canonical(event: CanonicalEvent) -> dict[str, Any]:
+    """Render a CanonicalEvent as a row for the Postgres `events` table.
+
+    Full fidelity — JSONB has no inline byte cap, so unlike the AgentCore
+    `to_audit_record` path there is no truncation/SHA dance. `content_sha256`
+    stays None (kept for schema parity / future large-blob offloading).
+    """
+    return {
+        "event_id": event.event_id,
+        "schema_version": event.schema_version,
+        "actor_id": event.actor_id,
+        "project_id": event.project_id,
+        "session_id": event.session_id,
+        "event_type": event.event_type,
+        "event_ts": event.timestamp,
+        "payload": event.payload,
+        "metadata": event.metadata,
+        "content_sha256": None,
+    }
+
+
 def audit_namespace(event: CanonicalEvent) -> str:
     """`/audit/{actor}/{project}/{session}/` — trailing slash is the AgentCore
     prefix-collision invariant for namespacePath IAM conditions."""

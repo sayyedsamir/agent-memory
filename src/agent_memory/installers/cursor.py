@@ -4,6 +4,13 @@ Writes:
   - `<root>/.cursor/hooks.json` — five hook events, each invoking
     `agent-memory hook <event-name>`.
   - `<root>/.cursor/mcp.json` — registers `agent-memory` as a stdio MCP server.
+  - `<root>/.cursor/rules/agent-memory.mdc` — an always-applied rule teaching the
+    agent the five memory tools as `agent-memory` CLI commands. This is the
+    fallback transport for orgs that disable MCP in Cursor (the rule tells the
+    agent to prefer native MCP tools when present, else use the CLI). Unlike
+    hooks.json/mcp.json — which deep-merge and preserve user-owned entries — this
+    rule is a *wholly-owned managed artifact*: `install` rewrites it to canonical
+    content and `uninstall` deletes it, so a manual edit to it is not preserved.
 
 Hook event names verified against Cursor's published spec (the IDE rejects
 unknown types at config-load time with an error listing the valid set).
@@ -50,6 +57,42 @@ MCP_SERVER_NAME = "agent-memory"
 # Bump if Cursor's schema versions change in a way that's incompatible.
 HOOKS_SCHEMA_VERSION = 1
 
+# Wholly-owned always-applied rule (see module docstring). The body documents
+# the five memory tools as CLI commands and tells the agent to prefer native
+# MCP tools when available, falling back to the CLI when MCP is disabled.
+CURSOR_RULE_PATH = ".cursor/rules/agent-memory.mdc"
+CURSOR_RULE = """---
+description: Long-term memory tools (agent-memory)
+alwaysApply: true
+---
+
+# Memory tools
+
+This project has a persistent memory store. Recording past sessions and
+injecting relevant context happen automatically via hooks — you do not call
+those. The tools below are for *deliberate* recall and curation.
+
+**Transport:** If native `agent-memory` MCP tools are available, prefer them.
+Otherwise run the `agent-memory` CLI from the shell (it is on PATH wherever the
+hooks run). Each command prints one JSON line to stdout.
+
+**At the start of every task, proactively pull memory:**
+- `agent-memory profile-summary` — the user's stable preferences/conventions.
+- `agent-memory search-memory "<topic>" [--top-k=5]` — prior context on what
+  you're about to work on. Search before assuming; the user expects you to
+  remember earlier decisions.
+
+**Curate when it matters:**
+- `agent-memory pin-memory "<durable fact>" [--scope=actor|project] [--tag=T]`
+  when the user states a lasting preference or project convention
+  (`--scope=project` for this codebase, `actor` for cross-project).
+- `agent-memory update-memory <id> [--content=...] [--tag=T]` to correct a stale
+  memory (prefer this over deleting).
+- `agent-memory delete-memory <id>` only to remove something clearly wrong.
+
+Secrets are redacted automatically before storage; never paste credentials.
+"""
+
 
 class CursorInstaller:
     name = "cursor"
@@ -69,6 +112,9 @@ class CursorInstaller:
         existing_mcp = load_json_or_empty(mcp_path)
         new_mcp = _merge_mcp_server(existing_mcp)
         result.actions.append(_write_or_unchanged(mcp_path, existing_mcp, new_mcp))
+
+        rule_path = root / CURSOR_RULE_PATH
+        result.actions.append(_write_text_or_unchanged(rule_path, CURSOR_RULE))
 
         return result
 
@@ -91,12 +137,17 @@ class CursorInstaller:
         else:
             result.actions.append(InstallAction(mcp_path, "skipped", "not present"))
 
+        # The rule file is wholly ours — remove only this file, never the
+        # `.cursor/rules/` dir (the user may keep other rules there).
+        result.actions.append(_remove_text_if_present(root / CURSOR_RULE_PATH))
+
         return result
 
-    def generated_settings(self, root: Path) -> dict[str, dict]:
+    def generated_settings(self, root: Path) -> dict[str, Any]:
         return {
             ".cursor/hooks.json": _merge_hooks({}),
             ".cursor/mcp.json": _merge_mcp_server({}),
+            CURSOR_RULE_PATH: CURSOR_RULE,
         }
 
 
@@ -193,6 +244,23 @@ def _write_or_unchanged(path: Path, before: dict, after: dict) -> InstallAction:
         return InstallAction(path, "unchanged")
     write_json_pretty(path, after)
     return InstallAction(path, "wrote")
+
+
+def _write_text_or_unchanged(path: Path, content: str) -> InstallAction:
+    """Write a wholly-owned text file (the rule). String equality, not dict
+    equality — the JSON helpers don't apply."""
+    if path.exists() and path.read_text() == content:
+        return InstallAction(path, "unchanged")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return InstallAction(path, "wrote")
+
+
+def _remove_text_if_present(path: Path) -> InstallAction:
+    if not path.exists():
+        return InstallAction(path, "skipped", "not present")
+    path.unlink()
+    return InstallAction(path, "removed")
 
 
 def _remove_or_rewrite(path: Path, before: dict, after: dict) -> InstallAction:

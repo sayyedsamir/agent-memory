@@ -17,7 +17,6 @@ import sys
 from typing import IO, Callable
 from uuid import UUID, uuid4
 
-from agent_memory.backend.agentcore import AgentCoreClient
 from agent_memory.config import Config, load_config
 from agent_memory.events import (
     PAYLOAD_MODELS,
@@ -49,9 +48,12 @@ _CLAUDE_CODE_HOOK_EVENTS = frozenset({
     "Stop",
 })
 
-InjectionCallback = Callable[
-    [Config, CanonicalEvent, AgentCoreClient], "str | None"
-]
+# The callback builds the MemoryServiceClient it needs and closes it — keeping
+# backend wiring out of the shared hook skeleton.
+InjectionCallback = Callable[[Config, CanonicalEvent], "str | None"]
+
+
+PostSpoolCallback = Callable[[Config, CanonicalEvent, "str | None"], None]
 
 
 def run_hook(
@@ -62,6 +64,7 @@ def run_hook(
     stdout: IO[str] | None = None,
     session_id: UUID | None = None,
     injection_callback: InjectionCallback | None = None,
+    post_spool_callback: PostSpoolCallback | None = None,
 ) -> int:
     stdin = stdin or sys.stdin
     stderr = stderr or sys.stderr
@@ -101,9 +104,16 @@ def run_hook(
 
     _spool_event_to_streams(event)
 
+    if post_spool_callback is not None:
+        # Defensive: a post-spool side effect (e.g. spawning distillation) must
+        # never break the hook — the event is already durably spooled.
+        try:
+            post_spool_callback(config, event, harness)
+        except Exception:
+            log.exception("agent-memory %s: post-spool callback failed", event_type)
+
     if injection_callback is not None:
-        client = AgentCoreClient(config)
-        block = injection_callback(config, event, client)
+        block = injection_callback(config, event)
         formatted = format_hook_output(
             harness, event_type, block, stderr=stderr
         )

@@ -16,9 +16,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
-from agent_memory.backend.agentcore import AgentCoreClient
 from agent_memory.config import load_config
-from agent_memory.mcp_toolset import AgentMemoryToolset
+from agent_memory.mcp_toolset import AgentMemoryToolset, dispatch_tool
 
 
 log = logging.getLogger(__name__)
@@ -127,7 +126,7 @@ def build_server(toolset: AgentMemoryToolset) -> Server:
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         try:
-            result = _dispatch(toolset, name, arguments or {})
+            result = dispatch_tool(toolset, name, arguments or {})
         except ValueError as exc:
             return [TextContent(type="text", text=f"error: {exc}")]
         except Exception as exc:  # pragma: no cover - surfaces upstream
@@ -138,41 +137,9 @@ def build_server(toolset: AgentMemoryToolset) -> Server:
     return server
 
 
-def _dispatch(
-    toolset: AgentMemoryToolset, name: str, args: dict[str, Any]
-) -> Any:
-    if name == "search_memory":
-        return toolset.search_memory(
-            query=args.get("query", ""),
-            top_k=int(args.get("top_k", 5)),
-            filters=args.get("filters"),
-        )
-    if name == "pin_memory":
-        result = toolset.pin_memory(
-            content=args.get("content", ""),
-            tags=args.get("tags"),
-            scope=args.get("scope", "actor"),
-        )
-        return {"memory_id": result.memory_id, "namespace": result.namespace}
-    if name == "update_memory":
-        toolset.update_memory(
-            memory_id=args.get("memory_id", ""),
-            content=args.get("content"),
-            tags=args.get("tags"),
-        )
-        return {"updated": True}
-    if name == "delete_memory":
-        toolset.delete_memory(memory_id=args.get("memory_id", ""))
-        return {"deleted": True}
-    if name == "profile_summary":
-        return toolset.profile_summary()
-    raise ValueError(f"unknown tool: {name}")
-
-
 async def _serve() -> None:
     config = load_config()
-    client = AgentCoreClient(config)
-    toolset = AgentMemoryToolset(config=config, client=client)
+    toolset = AgentMemoryToolset(config=config)
     server = build_server(toolset)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(

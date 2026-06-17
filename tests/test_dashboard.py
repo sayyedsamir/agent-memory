@@ -1,311 +1,200 @@
+"""Dashboard tests against a fake memory-service client."""
+
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from starlette.testclient import TestClient
 
-from agent_memory.backend.agentcore import AgentCoreClient, MemoryRecord
-from agent_memory.backend.strategies import StrategyMap
+from agent_memory.backend.namespace import EventFilter
+from agent_memory.backend.types import MemoryRecord
 from agent_memory.config import Config
 from agent_memory.dashboard.app import DashboardContext, create_app
-from agent_memory.dashboard.audit import (
-    group_sessions,
-    parse_audit_record,
-    sort_events,
-)
-from agent_memory.dashboard.memory_display import format_memory_display, format_remembered_block
+from agent_memory.dashboard.audit import group_sessions, parse_audit_record, sort_events
 from agent_memory.dashboard.service import ApiError, DashboardService
-from agent_memory.events import CanonicalEvent
+
+
+# --- fake service client ---------------------------------------------------
+
+
+class FakeClient:
+    def __init__(self, *, prefs=None, semantic=None, summary=None, events=None, reachable=True):
+        self._by_type = {
+            "preference": prefs or [],
+            "semantic": semantic or [],
+            "summary": summary or [],
+        }
+        self._events = events or []
+        self._reachable = reachable
+        self.upserts, self.updates, self.deletes = [], [], []
+
+    def ping(self):
+        return self._reachable
+
+    def list_memories(self, *, actor_id, type, project_id=None, limit=20):
+        return self._by_type.get(type, [])
+
+    def search_memories(self, *, actor_id, query, type="semantic", project_id=None, top_k=3):
+        return self._by_type["semantic"]
+
+    def query_events(self, filt: EventFilter, *, since=None, limit=100):
+        if filt.session_id:
+            return [e for e in self._events if str(e["session_id"]) == filt.session_id]
+        return self._events
+
+    def upsert_memory(self, **kw): self.upserts.append(kw); return "new-id"
+    def update_memory(self, **kw): self.updates.append(kw)
+    def delete_memory(self, *, memory_id): self.deletes.append(memory_id)
+    def close(self): pass
+
+
+class FakeEmbedderUnused:  # not used; the service embeds, clients don't
+    pass
+
+
+def _rec(text, rid="r1", score=None):
+    return MemoryRecord(record_id=rid, text=text, namespaces=[], metadata={}, score=score)
+
+
+def _event(eid, sid, etype="user_prompt", prompt="hi"):
+    return {
+        "event_id": eid, "actor_id": "alice", "project_id": "proj",
+        "session_id": sid, "event_type": etype,
+        "event_ts": datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc),
+        "payload": {"prompt": prompt} if etype == "user_prompt" else {},
+        "metadata": {"harness": "claude_code"},
+    }
+
+
+def _service(client=None, tmp_path=None):
+    return DashboardService(
+        config=Config(service_url="http://x"),
+        client=client or FakeClient(),
+        actor_id="alice", project_id="proj",
+        project_root=tmp_path or Path("/tmp"),
+    )
+
+
+# --- service: overview / config -------------------------------------------
+
+
+def test_overview_reports_service_and_spool(tmp_path):
+    svc = _service(client=FakeClient(prefs=[_rec("prefers pytest")]), tmp_path=tmp_path)
+    ov = svc.overview()
+    assert ov["service"]["reachable"] is True
+    assert "spool" in ov
+    assert ov["scope"]["actor_id"] == "alice"
+    assert ov["injection_preview"]["status"].startswith("ok")
+
+
+def test_configuration_exposes_client_shape(tmp_path):
+    cfg = _service(tmp_path=tmp_path).configuration()
+    assert cfg["service_url_set"] is True
+    assert "database_url_set" not in cfg
+
+
+# --- service: memories -----------------------------------------------------
+
+
+def test_list_memories_profile():
+    svc = _service(client=FakeClient(prefs=[_rec("prefers pytest", "p1")]))
+    out = svc.list_memories(kind="profile")
+    assert out["records"][0]["text"] == "prefers pytest"
+
+
+def test_list_memories_semantic_search_path():
+    svc = _service(client=FakeClient(semantic=[_rec("uses redis", "s1", 0.9)]))
+    out = svc.list_memories(kind="semantic", query="cache")
+    assert out["records"][0]["text"] == "uses redis"
+
+
+def test_list_memories_semantic_list_path():
+    svc = _service(client=FakeClient(semantic=[_rec("uses redis", "s1")]))
+    out = svc.list_memories(kind="semantic")  # no query → list
+    assert out["records"][0]["memory_id"] == "s1"
+
+
+def test_list_memories_invalid_kind():
+    with pytest.raises(ApiError):
+        _service().list_memories(kind="bogus")
+
+
+def test_pin_update_delete_roundtrip():
+    client = FakeClient()
+    svc = _service(client=client)
+    assert svc.pin_memory(content="always rebase", scope="project")["memory_id"] == "new-id"
+    assert client.upserts[0]["pinned"] is True
+    svc.update_memory(memory_id="m1", content="x")
+    assert client.updates[0]["content"] == "x"
+    svc.delete_memory(memory_id="m1")
+    assert client.deletes == ["m1"]
+
+
+# --- service: audit --------------------------------------------------------
+
+
+def test_audit_sessions_groups(tmp_path):
+    events = [_event("e1", "sess-1"), _event("e2", "sess-1", "stop")]
+    svc = _service(client=FakeClient(events=events), tmp_path=tmp_path)
+    out = svc.audit_sessions(hide_noise=False)
+    assert out["total_events"] == 2
+    assert out["sessions"][0]["session_id"] == "sess-1"
+    assert out["sessions"][0]["event_count"] == 2
+
+
+def test_audit_session_timeline():
+    events = [_event("e1", "sess-9", prompt="do the thing")]
+    svc = _service(client=FakeClient(events=events))
+    detail = svc.audit_session("sess-9")
+    assert detail["events"][0]["summary"] == "do the thing"
+    assert detail["error"] is None
+
+
+# --- audit helpers (pure) --------------------------------------------------
+
+
+def test_parse_audit_record_from_event_row():
+    view = parse_audit_record(_event("e1", "sess-1", prompt="hello"))
+    assert view.event_type == "user_prompt"
+    assert view.session_id == "sess-1"
+    assert view.harness == "claude_code"
+    assert view.summary == "hello"
+
+
+def test_group_and_sort():
+    events = [parse_audit_record(_event(f"e{i}", "s", prompt=f"p{i}")) for i in range(3)]
+    sessions = group_sessions(events)
+    assert sessions[0].event_count == 3
+    assert [e.event_id for e in sort_events(events)] == ["e0", "e1", "e2"]
+
+
+# --- app (Starlette) -------------------------------------------------------
 
 
 @pytest.fixture
-def dashboard_app(write_config, fake_boto_client, monkeypatch: pytest.MonkeyPatch):
-    """App with DashboardContext.load stubbed — no real AWS at startup."""
-    from agent_memory.config import load_config
+def dashboard_app(monkeypatch, tmp_path):
+    cfg = Config(service_url="http://x")
+    client = FakeClient(prefs=[_rec("prefers pytest", "p1")], events=[_event("e1", "sess-1")])
 
-    cfg = load_config()
-
-    def _load(_cfg: Config, *, project_root: Path) -> DashboardContext:
+    def _load(cls, c, *, project_root):
         return DashboardContext(
-            config=cfg,
-            project_root=project_root,
-            strategies=StrategyMap(preferences="pref-1", semantic="sem-1"),
-            default_actor="alice@example.com",
-            default_project="acme/repo",
-            client=AgentCoreClient(cfg, boto_client=fake_boto_client),
+            config=cfg, project_root=project_root,
+            default_actor="alice", default_project="proj", client=client,
         )
 
-    monkeypatch.setattr(DashboardContext, "load", _load)
-    return create_app(cfg)
+    monkeypatch.setattr(DashboardContext, "load", classmethod(_load))
+    return create_app(cfg, project_root=tmp_path)
 
 
-def _audit_event(**overrides) -> CanonicalEvent:
-    base = {
-        "actor_id": "alice@example.com",
-        "project_id": "acme/repo",
-        "session_id": uuid4(),
-        "event_type": "user_prompt",
-        "payload": {"prompt": "hello world"},
-        "metadata": {"harness": "cursor"},
-    }
-    base.update(overrides)
-    return CanonicalEvent(**base)
-
-
-def test_parse_audit_record_from_canonical_json() -> None:
-    event = _audit_event()
-    record = MemoryRecord(
-        record_id="rec-1",
-        text=event.model_dump_json(),
-        namespaces=[f"/audit/alice@example.com/acme/repo/{event.session_id}/"],
-        metadata={"event_type": {"stringValue": "user_prompt"}},
-        score=None,
-        created_at=datetime.now(timezone.utc),
-    )
-    view = parse_audit_record(record)
-    assert view.event_type == "user_prompt"
-    assert view.session_id == str(event.session_id)
-    assert "hello" in view.summary
-
-
-def test_group_sessions_sorts_by_event_count() -> None:
-    sid_rich = str(uuid4())
-    sid_noise = str(uuid4())
-    rich_events = sort_events([
-        parse_audit_record(
-            MemoryRecord(
-                record_id="1",
-                text=_audit_event(session_id=sid_rich, event_type="session_start").model_dump_json(),
-                namespaces=[],
-                metadata={},
-                score=None,
-                created_at=None,
-            )
-        ),
-        parse_audit_record(
-            MemoryRecord(
-                record_id="2",
-                text=_audit_event(
-                    session_id=sid_rich,
-                    event_type="stop",
-                    timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
-                ).model_dump_json(),
-                namespaces=[],
-                metadata={},
-                score=None,
-                created_at=None,
-            )
-        ),
-    ])
-    noise = parse_audit_record(
-        MemoryRecord(
-            record_id="3",
-            text=_audit_event(session_id=sid_noise, event_type="pre_tool", payload={"tool_name": "grep"}).model_dump_json(),
-            namespaces=[],
-            metadata={},
-            score=None,
-            created_at=None,
-        )
-    )
-    sessions = group_sessions(rich_events + [noise])
-    assert len(sessions) == 2
-    assert sessions[0].session_id == sid_rich
-    assert sessions[0].event_count == 2
-    assert "session_start" in sessions[0].event_types
-    assert sessions[1].is_noise is True
-
-    hidden = group_sessions(rich_events + [noise], hide_noise=True)
-    assert len(hidden) == 1
-    assert hidden[0].session_id == sid_rich
-
-
-def test_format_memory_display_parses_profile_json() -> None:
-    raw = json.dumps(
-        {
-            "preference": "Prefers bun over npm",
-            "context": "Explicit install preference",
-            "categories": ["tooling", "package management"],
-        }
-    )
-    display = format_memory_display(raw)
-    assert display["display_text"] == "Prefers bun over npm"
-    assert display["categories"] == ["tooling", "package management"]
-
-    block = format_remembered_block([display])
-    assert "Prefers bun over npm" in block
-    assert "[tooling, package management]" in block
-
-
-def test_audit_session_loads_by_namespace(
-    sample_config, agentcore_client,
-) -> None:
-    sid = uuid4()
-    event = _audit_event(session_id=sid)
-    agentcore_client._client.list_memory_records.return_value = {
-        "memoryRecordSummaries": [
-            {
-                "memoryRecordId": "audit-1",
-                "content": {"text": event.model_dump_json()},
-                "namespaces": [f"/audit/alice/acme/repo/{sid}/"],
-                "metadata": {"event_type": {"stringValue": "user_prompt"}},
-                "createdAt": datetime.now(timezone.utc),
-            }
-        ]
-    }
-    svc = DashboardService(
-        config=sample_config,
-        client=agentcore_client,
-        actor_id="alice@example.com",
-        project_id="acme/repo",
-    )
-    result = svc.audit_session(str(sid))
-    assert len(result["events"]) == 1
-    call = agentcore_client._client.list_memory_records.call_args
-    assert call.kwargs["namespacePath"] == f"/audit/alice@example.com/acme/repo/{sid}/"
-
-
-def test_dashboard_overview_endpoint(
-    dashboard_app, fake_boto_client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sts = type("S", (), {})()
-    sts.get_caller_identity = lambda: {"Arn": "arn:aws:iam::123:user/alice"}
-
-    def fake_boto(svc, **_kw):
-        if svc == "sts":
-            return sts
-        return fake_boto_client
-
-    monkeypatch.setattr("agent_memory.admin.boto3.client", fake_boto)
-    client = TestClient(dashboard_app)
-    resp = client.get("/api/overview")
+def test_app_overview_endpoint(dashboard_app):
+    resp = TestClient(dashboard_app).get("/api/overview")
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["scope"]["actor_id"] == "alice@example.com"
-    assert "spool" in body
-    assert "dead_letter" in body
-    assert "injection_preview" in body
+    assert resp.json()["service"]["reachable"] is True
 
 
-def test_dashboard_memories_invalid_kind(dashboard_app) -> None:
-    client = TestClient(dashboard_app)
-    resp = client.get("/api/memories?kind=invalid")
-    assert resp.status_code == 400
-
-
-def test_dashboard_pin_update_delete(
-    sample_config, agentcore_client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from agent_memory.backend.strategies import StrategyMap
-
-    svc = DashboardService(
-        config=sample_config,
-        client=agentcore_client,
-        strategies=StrategyMap(preferences="pref-1", semantic="sem-1"),
-        actor_id="alice@example.com",
-        project_id="acme/repo",
-    )
-    pinned = svc.pin_memory(content="prefers bun", tags=["tooling"])
-    assert pinned["memory_id"]
-
-    agentcore_client._client.batch_update_memory_records.return_value = {
-        "failedRecords": [],
-    }
-    updated = svc.update_memory(
-        memory_id="rec-stub", content="prefers pnpm"
-    )
-    assert updated["updated"] is True
-
-    deleted = svc.delete_memory(memory_id="rec-stub")
-    assert deleted["deleted"] is True
-    agentcore_client._client.delete_memory_record.assert_called_once()
-
-
-def test_dashboard_audit_sessions(
-    sample_config, agentcore_client,
-) -> None:
-    fake_boto_client = agentcore_client._client
-    sid = uuid4()
-    event = _audit_event(session_id=sid)
-    fake_boto_client.list_memory_records.return_value = {
-        "memoryRecordSummaries": [
-            {
-                "memoryRecordId": "audit-1",
-                "content": {"text": event.model_dump_json()},
-                "namespaces": [f"/audit/alice/acme/repo/{sid}/"],
-                "metadata": {"event_type": {"stringValue": "user_prompt"}},
-                "createdAt": datetime.now(timezone.utc),
-            }
-        ]
-    }
-    svc = DashboardService(
-        config=sample_config,
-        client=agentcore_client,
-        actor_id="alice@example.com",
-        project_id="acme/repo",
-    )
-    result = svc.audit_sessions(since="24h")
-    assert len(result["sessions"]) == 1
-    assert result["sessions"][0]["session_id"] == str(sid)
-
-
-def test_dashboard_scope_query_param(
-    dashboard_app, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict[str, str] = {}
-
-    def fake_query(client, *, actor, project, since, limit, now=None):
-        captured["actor"] = actor
-        captured["project"] = project
-        return []
-
-    monkeypatch.setattr("agent_memory.dashboard.service.query_audit", fake_query)
-    client = TestClient(dashboard_app)
-    resp = client.get(
-        "/api/audit/sessions?actor=ops@example.com&project=other/repo"
-    )
+def test_app_config_endpoint(dashboard_app):
+    resp = TestClient(dashboard_app).get("/api/config")
     assert resp.status_code == 200
-    assert captured["actor"] == "ops@example.com"
-    assert captured["project"] == "other/repo"
-
-
-def test_api_error_access_denied() -> None:
-    err = ApiError("access_denied", "nope", status=403)
-    assert err.status == 403
-    assert "nope" in str(err)
-
-
-def test_list_memory_records_clamps_max_results(
-    sample_config, fake_boto_client,
-) -> None:
-    client = AgentCoreClient(sample_config, boto_client=fake_boto_client)
-    client.list_memory_records(namespace_path="/audit/x/", max_results=200)
-    call = fake_boto_client.list_memory_records.call_args
-    assert call.kwargs["maxResults"] == 100
-
-
-def test_memory_record_metadata_is_json_safe() -> None:
-    from datetime import timezone
-
-    from agent_memory.backend.agentcore import MemoryRecord
-
-    record = MemoryRecord.from_api(
-        {
-            "memoryRecordId": "rec-1",
-            "content": {"text": "hello"},
-            "namespaces": ["/strategies/x/actors/y/"],
-            "metadata": {
-                "x-amz-agentcore-memory-createdAt": {
-                    "dateTimeValue": datetime(2026, 5, 14, 16, 59, 3, tzinfo=timezone.utc),
-                },
-            },
-            "createdAt": datetime(2026, 5, 14, 16, 58, 31, tzinfo=timezone.utc),
-        }
-    )
-    import json
-
-    json.dumps(record.metadata)
-    assert "2026-05-14" in record.metadata["x-amz-agentcore-memory-createdAt"]["dateTimeValue"]
+    assert resp.json()["service_url_set"] is True

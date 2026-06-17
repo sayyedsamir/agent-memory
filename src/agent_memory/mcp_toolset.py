@@ -1,24 +1,22 @@
 """The five MCP tools, factored as plain methods on a Toolset class.
 
-Keeping the tool implementations off the MCP transport surface means tests
-can exercise them without setting up an MCP client/server pair, and the
-slice 13 admin CLI can reuse the same code paths if needed.
+Keeping the tool implementations off the MCP transport surface means tests can
+exercise them without an MCP client/server pair.
 
-`AgentMemoryToolset` is constructed once per server lifetime — it caches the
-config, identity, and discovered strategy map at startup.
+`AgentMemoryToolset` caches config, identity, the Postgres client, and the
+embedding client for the server lifetime.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import Any
 
-from agent_memory.backend.agentcore import AgentCoreClient, MemoryRecord
-from agent_memory.backend.strategies import StrategyMap, discover_strategies
+from agent_memory.backend.types import MemoryRecord
 from agent_memory.config import Config
 from agent_memory.identity import resolve_identity
-from agent_memory.injection import profile, topical
 from agent_memory.redaction import DEFAULT_SCRUBBERS
 from agent_memory.redaction.scrubbers import apply_scrubbers
 
@@ -42,8 +40,7 @@ class AgentMemoryToolset:
         self,
         *,
         config: Config,
-        client: AgentCoreClient,
-        strategies: StrategyMap | None = None,
+        client: Any | None = None,
         actor_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
@@ -52,8 +49,11 @@ class AgentMemoryToolset:
             actor_id = actor_id or resolved_actor
             project_id = project_id or resolved_project
         self._config = config
+        if client is None:
+            from agent_memory.backend.service_client import MemoryServiceClient
+
+            client = MemoryServiceClient.from_config(config)
         self._client = client
-        self._strategies = strategies or discover_strategies(config)
         self._actor_id = actor_id
         self._project_id = project_id
 
@@ -66,64 +66,26 @@ class AgentMemoryToolset:
         top_k: int = DEFAULT_SEARCH_TOP_K,
         filters: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Semantic-search the actor + project's SEMANTIC namespace."""
+        """Semantic-search the actor's (+project) memories."""
         if not query or not query.strip():
             return []
-        if not self._strategies.semantic:
-            log.warning(
-                "agent-memory search_memory: no semantic strategy configured; "
-                "returning empty result."
-            )
-            return []
-        # AgentCore strategy namespaces only expand actorId/strategyId/sessionId;
-        # project lives in audit metadata, not at the strategy level (see
-        # injection._semantic_namespace docstring).
-        namespace = (
-            f"/strategies/{self._strategies.semantic}/actors/{self._actor_id}/"
+        records = self._client.search_memories(
+            actor_id=self._actor_id,
+            query=query,
+            type="semantic",
+            project_id=self._project_id,
+            top_k=top_k,
         )
-        records = self._client.retrieve_memory_records(
-            namespace=namespace, query=query, top_k=top_k,
-        )
-        # Defense-in-depth: any secret that escaped pre-write redaction must
-        # not be re-leaked at search time.
+        # Defense-in-depth: a secret that escaped pre-write redaction must not
+        # be re-leaked at search time.
         return [_record_to_result(_apply_inline_redaction(r)) for r in records]
 
     def profile_summary(self) -> list[dict[str, Any]]:
-        """Same content as the SessionStart `<remembered source="profile">`
-        block, but as a structured list (no XML tags) for MCP callers."""
-        if not self._strategies.preferences:
-            return []
-        result = profile(
-            actor_id=self._actor_id,
-            strategies=self._strategies,
-            client=self._client,
+        """The actor's preference memories as a structured list (no XML)."""
+        records = self._client.list_memories(
+            actor_id=self._actor_id, type="preference", limit=20
         )
-        if not result.block:
-            return []
-        # `profile()` already truncates and formats, but for MCP callers it's
-        # cleaner to expose individual records. Re-fetch the underlying
-        # records so the caller can iterate.
-        records = self._fetch_profile_records()
-        result_ids = set(result.ids)
-        return [
-            _record_to_result(_apply_inline_redaction(r))
-            for r in records
-            if r.record_id in result_ids
-        ]
-
-    def _fetch_profile_records(self) -> list[MemoryRecord]:
-        ns = (
-            f"/strategies/{self._strategies.preferences}/actors/"
-            f"{self._actor_id}/"
-        )
-        try:
-            return self._client.list_memory_records(namespace=ns, max_results=20)
-        except Exception as exc:  # fail-soft
-            log.warning(
-                "agent-memory profile_summary: retrieval failed (%s); "
-                "returning empty result.", exc,
-            )
-            return []
+        return [_record_to_result(_apply_inline_redaction(r)) for r in records]
 
     # --- write tools -----------------------------------------------------
 
@@ -134,12 +96,9 @@ class AgentMemoryToolset:
         tags: list[str] | None = None,
         scope: str = "actor",
     ) -> PinResult:
-        """Direct-write a long-term record into the pinned-memory namespace.
-
-        Pre-write redaction applies to `content`. The pin namespace doesn't
-        feed any AgentCore strategy, so pinned memories are stored verbatim
-        and surface only via `search_memory` / explicit lookups.
-        """
+        """Pin a curated long-term memory. Stored as a `semantic`, `pinned`
+        memory so it surfaces via `search_memory`; `scope` controls whether it's
+        project-scoped or actor-global."""
         if not content or not content.strip():
             raise ValueError("pin_memory: content must be non-empty")
         if scope not in ("actor", "project"):
@@ -148,20 +107,22 @@ class AgentMemoryToolset:
             )
 
         scrubbed, _ = apply_scrubbers(content, DEFAULT_SCRUBBERS)
-        namespace = self._pin_namespace(scope)
-        metadata: dict[str, Any] = {
-            "scope": scope,
-            "actor_id": self._actor_id,
-            "project_id": self._project_id,
-        }
+        project_id = self._project_id if scope == "project" else None
+        metadata: dict[str, Any] = {"scope": scope, "actor_id": self._actor_id}
+        if project_id:
+            metadata["project_id"] = project_id
         if tags:
             metadata["tags"] = list(tags)
 
-        memory_id = self._client.pin_memory(
-            namespace=namespace,
+        memory_id = self._client.upsert_memory(
+            actor_id=self._actor_id,
+            type="semantic",
             content=scrubbed,
+            project_id=project_id,
             metadata=metadata,
+            pinned=True,
         )
+        namespace = f"/memories/semantic/{project_id or 'global'}/"
         return PinResult(memory_id=memory_id, namespace=namespace)
 
     def update_memory(
@@ -182,6 +143,7 @@ class AgentMemoryToolset:
             scrubbed_content, _ = apply_scrubbers(content, DEFAULT_SCRUBBERS)
 
         metadata = {"tags": list(tags)} if tags is not None else None
+        # The service re-embeds when content changes.
         self._client.update_memory(
             memory_id=memory_id,
             content=scrubbed_content,
@@ -192,13 +154,6 @@ class AgentMemoryToolset:
         if not memory_id:
             raise ValueError("delete_memory: memory_id is required")
         self._client.delete_memory(memory_id=memory_id)
-
-    # --- helpers ---------------------------------------------------------
-
-    def _pin_namespace(self, scope: str) -> str:
-        if scope == "project":
-            return f"/pins/actor/{self._actor_id}/project/{self._project_id}/"
-        return f"/pins/actor/{self._actor_id}/"
 
 
 def _record_to_result(record: MemoryRecord) -> dict[str, Any]:
@@ -217,6 +172,38 @@ def _apply_inline_redaction(record: MemoryRecord) -> MemoryRecord:
     scrubbed, _counts = apply_scrubbers(record.text, DEFAULT_SCRUBBERS)
     if scrubbed == record.text:
         return record
-    import dataclasses
-
     return dataclasses.replace(record, text=scrubbed)
+
+
+def dispatch_tool(toolset: AgentMemoryToolset, name: str, args: dict[str, Any]) -> Any:
+    """Map a tool name + arguments onto a toolset method, returning a JSON-able
+    result. Shared by both transports — the stdio MCP server (`mcp_server.py`)
+    and the CLI tool subcommands (`cli.py`) — so the two never drift. Lives here,
+    off the MCP transport surface, and pulls in no `mcp`-package imports.
+    """
+    if name == "search_memory":
+        return toolset.search_memory(
+            query=args.get("query", ""),
+            top_k=int(args.get("top_k", 5)),
+            filters=args.get("filters"),
+        )
+    if name == "pin_memory":
+        result = toolset.pin_memory(
+            content=args.get("content", ""),
+            tags=args.get("tags"),
+            scope=args.get("scope", "actor"),
+        )
+        return {"memory_id": result.memory_id, "namespace": result.namespace}
+    if name == "update_memory":
+        toolset.update_memory(
+            memory_id=args.get("memory_id", ""),
+            content=args.get("content"),
+            tags=args.get("tags"),
+        )
+        return {"updated": True}
+    if name == "delete_memory":
+        toolset.delete_memory(memory_id=args.get("memory_id", ""))
+        return {"deleted": True}
+    if name == "profile_summary":
+        return toolset.profile_summary()
+    raise ValueError(f"unknown tool: {name}")

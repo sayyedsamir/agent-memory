@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from agent_memory.installers.cursor import (
+    CURSOR_RULE,
+    CURSOR_RULE_PATH,
     HOOK_COMMAND_PREFIX,
     MCP_SERVER_NAME,
     CursorInstaller,
@@ -179,3 +181,61 @@ def test_is_our_entry_recognises_command_prefix() -> None:
     assert _is_our_entry({"command": "agent-memory hook session-start"})
     assert not _is_our_entry({"command": "echo hi"})
     assert not _is_our_entry({"not_command": "x"})
+
+
+# --- rule file (MCP-free tool transport) ----------------------------------
+
+
+def _rule_path(root: Path) -> Path:
+    return root / ".cursor" / "rules" / "agent-memory.mdc"
+
+
+def _golden_rule() -> str:
+    return (GOLDEN_DIR / "clean_install_rule.mdc").read_text()
+
+
+def test_install_writes_rule_file(tmp_path: Path) -> None:
+    CursorInstaller().install(tmp_path)
+    golden = _golden_rule()
+    assert _rule_path(tmp_path).read_text() == golden
+    assert golden == CURSOR_RULE  # the golden tracks the module constant
+
+
+def test_install_rule_has_always_apply_frontmatter(tmp_path: Path) -> None:
+    """The rule must be always-injected so the agent sees the tools every session."""
+    CursorInstaller().install(tmp_path)
+    assert "alwaysApply: true" in _rule_path(tmp_path).read_text()
+
+
+def test_generated_settings_includes_rule(tmp_path: Path) -> None:
+    snap = CursorInstaller().generated_settings(tmp_path)
+    assert snap[CURSOR_RULE_PATH] == _golden_rule()
+
+
+def test_install_rule_idempotent(tmp_path: Path) -> None:
+    inst = CursorInstaller()
+    inst.install(tmp_path)
+    first = _rule_path(tmp_path).read_text()
+    second = inst.install(tmp_path)
+    assert _rule_path(tmp_path).read_text() == first
+    assert second.changed is False
+
+
+def test_uninstall_removes_rule_file(tmp_path: Path) -> None:
+    inst = CursorInstaller()
+    inst.install(tmp_path)
+    assert _rule_path(tmp_path).exists()
+    inst.uninstall(tmp_path)
+    assert not _rule_path(tmp_path).exists()
+
+
+def test_uninstall_preserves_other_user_rules(tmp_path: Path) -> None:
+    inst = CursorInstaller()
+    inst.install(tmp_path)
+    other = tmp_path / ".cursor" / "rules" / "my-rule.mdc"
+    other.write_text("user rule\n")
+
+    inst.uninstall(tmp_path)
+
+    assert not _rule_path(tmp_path).exists()
+    assert other.exists() and other.read_text() == "user rule\n"

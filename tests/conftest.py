@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
-from agent_memory.backend.agentcore import AgentCoreClient
-from agent_memory.config import Config
+
+TEST_DB_ENV = "AGENT_MEMORY_TEST_DATABASE_URL"
 
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -44,73 +44,62 @@ def _isolate_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture
-def sample_config() -> Config:
-    return Config(
-        memory_arn="arn:aws:bedrock-agentcore:us-west-2:123456789012:memory/abc123",
-        actor_id="alice@example.com",
-        project_id="acme/repo",
-        aws_region="us-west-2",
-    )
-
-
-@pytest.fixture
-def fake_boto_client() -> MagicMock:
-    client = MagicMock()
-    client.create_event.return_value = {"eventId": "evt-stub-001"}
-    client.batch_create_memory_records.return_value = {
-        "successfulRecords": [{"requestIdentifier": "stub", "memoryRecordId": "rec-stub"}],
-        "failedRecords": [],
-    }
-    return client
-
-
-@pytest.fixture
-def agentcore_client(sample_config: Config, fake_boto_client: MagicMock) -> AgentCoreClient:
-    return AgentCoreClient(sample_config, boto_client=fake_boto_client)
-
-
-@pytest.fixture
 def write_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A recording-only config: explicit identity, no database_url.
+
+    Without a database_url, injection fails soft (no DB) — so hook tests stay
+    fully offline (no Postgres connect, no embedding gateway call) while the
+    spool write path still works.
+    """
     cfg = tmp_path / "config.toml"
     cfg.write_text(
-        'memory_arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:memory/abc123"\n'
         'actor_id = "alice@example.com"\n'
         'project_id = "acme/repo"\n'
-        'aws_region = "us-west-2"\n'
     )
     monkeypatch.setenv("AGENT_MEMORY_CONFIG", str(cfg))
     return cfg
 
 
-def load_hook_fixture(harness: str, event: str) -> dict[str, Any]:
-    path = HOOK_PAYLOADS_DIR / harness / f"{event}.json"
-    return json.loads(path.read_text())
+@pytest.fixture(scope="session")
+def _pg_migrated_url() -> str:
+    """Session-scoped: ensure the test DB has migrations applied exactly once.
+
+    Skips the whole `pg`-marked test if `AGENT_MEMORY_TEST_DATABASE_URL` is
+    unset (the default in CI without Docker). To run these locally:
+        docker compose up -d
+        export AGENT_MEMORY_TEST_DATABASE_URL=postgresql://agent_memory:agent_memory@localhost:5432/agent_memory
+    """
+    url = os.environ.get(TEST_DB_ENV)
+    if not url:
+        pytest.skip(f"{TEST_DB_ENV} not set; skipping Postgres integration test")
+    import psycopg
+
+    from agent_memory.migrate import run_migrations
+
+    with psycopg.connect(url) as conn:
+        run_migrations(conn)
+    return url
 
 
 @pytest.fixture
-def stub_strategies(monkeypatch: pytest.MonkeyPatch):
-    """Stub `discover_strategies` in both hook modules.
+def pg_conn(_pg_migrated_url: str):
+    """Function-scoped psycopg connection to the migrated test DB.
 
-    Returns a setter `set_strategies(preferences=..., semantic=..., summary=...)`
-    that replaces the in-process StrategyMap. Tests that don't call the setter
-    get an empty map (all roles None) — equivalent to "no strategies discovered
-    and none pinned in config", which is the slice-02-baseline state.
+    Truncates `events` and `memories` before each test so cases don't leak into
+    one another. `schema_migrations` is left intact.
     """
-    from agent_memory.backend.strategies import StrategyMap
+    import psycopg
 
-    box: dict[str, StrategyMap] = {"map": StrategyMap()}
+    conn = psycopg.connect(_pg_migrated_url)
+    with conn.cursor() as cur:
+        cur.execute("TRUNCATE events, memories")
+    conn.commit()
+    try:
+        yield conn
+    finally:
+        conn.close()
 
-    def _discover(_config, **_kwargs):
-        return box["map"]
 
-    monkeypatch.setattr(
-        "agent_memory.hooks.session_start.discover_strategies", _discover
-    )
-    monkeypatch.setattr(
-        "agent_memory.hooks.user_prompt_submit.discover_strategies", _discover
-    )
-
-    def set_strategies(**kwargs) -> None:
-        box["map"] = StrategyMap(**kwargs)
-
-    return set_strategies
+def load_hook_fixture(harness: str, event: str) -> dict[str, Any]:
+    path = HOOK_PAYLOADS_DIR / harness / f"{event}.json"
+    return json.loads(path.read_text())

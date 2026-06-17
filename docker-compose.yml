@@ -1,0 +1,48 @@
+# Local-dev backend for agent-memory.
+#
+#   docker compose up -d        # starts Postgres (pgvector)
+#   export DATABASE_URL=postgresql://agent_memory:agent_memory@localhost:5432/agent_memory
+#   agent-memory migrate        # create the schema
+#   agent-memory server         # run the memory service on :7000 (host)
+#   export AGENT_MEMORY_SERVICE_URL=http://localhost:7000   # for clients/hooks
+#
+# The memory service (DB + embedding) is `agent-memory server`. Run it on the
+# host as above, or containerize it later with a Dockerfile (see the commented
+# `memory-service` block below). DATABASE_URL / AGENT_MEMORY_SERVICE_URL are
+# swappable for the real dev environment without code changes. The Postgres
+# image is plain postgres:16 with the pgvector extension prebuilt.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: agent-memory-postgres
+    environment:
+      POSTGRES_USER: agent_memory
+      POSTGRES_PASSWORD: agent_memory
+      POSTGRES_DB: agent_memory
+    ports:
+      - "5432:5432"
+    volumes:
+      - agent_memory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_memory -d agent_memory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Optional: run the memory service in a container too (needs a Dockerfile that
+  # installs this package). Until then, run `agent-memory server` on the host.
+  #
+  # memory-service:
+  #   build: .
+  #   command: agent-memory server --host 0.0.0.0 --port 7000
+  #   environment:
+  #     DATABASE_URL: postgresql://agent_memory:agent_memory@postgres:5432/agent_memory
+  #     OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+  #     OPENAI_API_KEY: ${OPENAI_API_KEY}
+  #   ports: ["7000:7000"]
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+
+volumes:
+  agent_memory_pgdata:

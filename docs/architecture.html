@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-memory — Architecture</title>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --border: #1f2737;
+      --ink: #e6edf3;
+      --muted: #8b97a8;
+      --accent: #4c8dff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      padding: 32px 24px 64px;
+    }
+    header { max-width: 1200px; margin: 0 auto 24px; }
+    h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+    h1 small { color: var(--muted); font-weight: 500; font-size: 15px; }
+    .sub { color: var(--muted); max-width: 900px; }
+    .card {
+      max-width: 1200px; margin: 0 auto 28px;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 22px 24px;
+    }
+    .card h2 { font-size: 16px; margin: 0 0 14px; color: var(--accent); letter-spacing: .02em; text-transform: uppercase; }
+    .mermaid { display: flex; justify-content: center; }
+    .legend { display: flex; flex-wrap: wrap; gap: 16px; max-width: 1200px; margin: 0 auto 28px; color: var(--muted); font-size: 13px; }
+    .legend span { display: inline-flex; align-items: center; gap: 7px; }
+    .swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(255,255,255,.15); }
+    .tbl { width: 100%; border-collapse: collapse; }
+    .tbl th, .tbl td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .tbl th { color: var(--muted); font-weight: 600; }
+    .tbl code { color: #ffd479; }
+    footer { max-width: 1200px; margin: 8px auto 0; color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>agent-memory <small>— persistent memory adapter for AI coding agents</small></h1>
+    <p class="sub">
+      Lifecycle hooks record every coding session into a local WAL spool, distil durable memories
+      with the harness's <em>own</em> model at session end, and a drainer ships them to a memory
+      service backed by Postgres + pgvector. Retrieved memory is injected back into the agent's context.
+    </p>
+  </header>
+
+  <div class="legend">
+    <span><span class="swatch" style="background:#1f3a5f"></span> Client / harness side (per-machine)</span>
+    <span><span class="swatch" style="background:#3a2f5f"></span> Memory service (server side)</span>
+    <span><span class="swatch" style="background:#1f4f3a"></span> Storage</span>
+    <span><span class="swatch" style="background:#5f4a1f"></span> External gateway</span>
+  </div>
+
+  <div class="card">
+    <h2>System architecture</h2>
+    <pre class="mermaid">
+flowchart TB
+  subgraph CLIENT["🖥️ Client side — one per developer machine"]
+    direction TB
+    H["Harness<br/>Claude Code · Cursor · Codex"]:::client
+    subgraph HOOKS["5 lifecycle hooks"]
+      direction LR
+      SS["SessionStart"]:::client
+      UP["UserPromptSubmit"]:::client
+      PRE["PreToolUse"]:::client
+      POST["PostToolUse"]:::client
+      STOP["Stop"]:::client
+    end
+    NORM["Normalise <br/>→ CanonicalEvent<br/>+ secret redaction"]:::client
+    SPOOL[("SQLite WAL spool<br/>streams: audit · extraction · memory_write<br/>hook returns in ~5 ms")]:::client
+    DISTILL["distill pass<br/>harness's own model<br/>claude / cursor-agent / gateway"]:::client
+    INJECT["Injection<br/>profile + topical<br/>&lt;remembered&gt; block"]:::client
+    DRAINER["Drainer<br/>long-running, pull-based"]:::client
+    MCP["MCP server (5 tools)<br/>search · pin · update · delete · profile_summary"]:::client
+    IDENT["Identity<br/>actor_id ← git email<br/>project_id ← git remote"]:::client
+  end
+
+  subgraph SERVER["☁️ Memory service — HTTP API :7000"]
+    direction TB
+    API["Starlette / uvicorn<br/>/events · /memories · /memories/search · /health"]:::server
+    EMB["Embedding client"]:::server
+  end
+
+  subgraph STORE["🗄️ Storage"]
+    direction TB
+    PG[("Postgres 16/17 + pgvector<br/>events table<br/>memories table — vector(1536), HNSW cosine")]:::store
+  end
+
+  GATEWAY["LiteLLM gateway<br/>OpenAI-compatible<br/>embeddings + reasoning"]:::ext
+
+  H --> SS & UP & PRE & POST & STOP
+  SS & UP & PRE & POST & STOP --> NORM --> SPOOL
+  IDENT -.actor/project.-> NORM
+  STOP --> DISTILL
+  DISTILL -->|reads turns| SPOOL
+  DISTILL -->|memory_write candidates| SPOOL
+  DISTILL -.headless fallback.-> GATEWAY
+
+  SS -.->|profile| INJECT
+  UP -.->|topical| INJECT
+  INJECT -->|GET /memories, /search| API
+  INJECT -->|&lt;remembered&gt;| H
+
+  SPOOL --> DRAINER
+  DRAINER -->|audit → POST /events| API
+  DRAINER -->|memory_write → POST /memories| API
+
+  H <-->|stdio| MCP
+  MCP <-->|HTTP| API
+
+  API --> EMB
+  EMB <-->|embed text| GATEWAY
+  API <-->|SQL| PG
+
+  classDef client fill:#1f3a5f,stroke:#4c8dff,color:#e6edf3;
+  classDef server fill:#3a2f5f,stroke:#a07cff,color:#e6edf3;
+  classDef store  fill:#1f4f3a,stroke:#43d18b,color:#e6edf3;
+  classDef ext    fill:#5f4a1f,stroke:#ffb74d,color:#e6edf3;
+    </pre>
+  </div>
+
+  <div class="card">
+    <h2>Write path — recording a session (sequence)</h2>
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant H as Harness
+  participant Hook as Hooks
+  participant SP as SQLite spool
+  participant D as distill (own model)
+  participant DR as Drainer
+  participant API as Memory service
+  participant GW as LiteLLM gateway
+  participant PG as Postgres + pgvector
+
+  H->>Hook: session / prompt / tool events
+  Hook->>Hook: normalise + redact secrets
+  Hook->>SP: append (audit) — returns ~5 ms
+  H->>Hook: Stop
+  Hook->>D: distill session turns
+  D->>SP: enqueue memory_write candidates
+  loop every poll interval
+    DR->>SP: read pending batch
+    DR->>API: POST /events (audit, idempotent)
+    DR->>API: POST /memories (candidate text)
+    API->>GW: embed(text)
+    GW-->>API: vector(1536)
+    API->>PG: INSERT events / UPSERT memories
+  end
+    </pre>
+  </div>
+
+  <div class="card">
+    <h2>Read path — injecting memory into a new session (sequence)</h2>
+    <pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant H as Harness
+  participant Inj as Injection
+  participant API as Memory service
+  participant GW as LiteLLM gateway
+  participant PG as Postgres + pgvector
+
+  H->>Inj: SessionStart / UserPromptSubmit
+  Inj->>API: GET /memories (profile — preferences)
+  Inj->>API: POST /memories/search (topical, prompt)
+  API->>GW: embed(prompt)
+  GW-->>API: query vector
+  API->>PG: HNSW cosine search (1 - distance)
+  PG-->>API: top-k memories
+  API-->>Inj: profile + semantic hits
+  Inj-->>H: &lt;remembered&gt; … &lt;/remembered&gt; block
+    </pre>
+  </div>
+
+  <div class="card">
+    <h2>Components at a glance</h2>
+    <table class="tbl">
+      <tr><th>Layer</th><th>Component</th><th>Responsibility</th></tr>
+      <tr><td>Client</td><td><code>hooks/</code></td><td>Capture lifecycle events, normalise to <code>CanonicalEvent</code>, redact secrets, append to spool.</td></tr>
+      <tr><td>Client</td><td><code>spool/</code> (SQLite WAL)</td><td>Durable local queue; decouples hook latency from DB/service availability. Streams: audit, extraction, memory_write.</td></tr>
+      <tr><td>Client</td><td><code>distill.py</code></td><td>At Stop, the harness's own model distils durable memory candidates → enqueues memory_write.</td></tr>
+      <tr><td>Client</td><td><code>injection.py</code></td><td>Builds the <code>&lt;remembered&gt;</code> block: profile (preferences) + topical (pgvector search).</td></tr>
+      <tr><td>Client</td><td><code>spool/drainer.py</code></td><td>Pull-based shipper: audit → <code>/events</code>, memory_write → <code>/memories</code>. Backoff + dead-letter.</td></tr>
+      <tr><td>Client</td><td><code>mcp_server.py</code></td><td>5 agent-driven tools: search_memory, pin_memory, update_memory, delete_memory, profile_summary.</td></tr>
+      <tr><td>Server</td><td><code>server/</code> (Starlette)</td><td>HTTP API; owns Postgres + embedding. Clients only speak HTTP to it.</td></tr>
+      <tr><td>Storage</td><td>Postgres + pgvector</td><td><code>events</code> (audit) + <code>memories</code> (<code>vector(1536)</code>, HNSW cosine index).</td></tr>
+      <tr><td>External</td><td>LiteLLM gateway</td><td>OpenAI-compatible endpoint for embeddings and the reasoning/distillation fallback.</td></tr>
+    </table>
+  </div>
+
+  <footer>
+    Generated for the <code>feat/postgres-backend</code> branch. See <code>docs/adr/0005-postgres-backend-and-git-identity.md</code> and <code>CONTEXT.md</code>.
+  </footer>
+
+  <script>
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: "dark",
+      themeVariables: { fontSize: "14px", lineColor: "#5b6b85", primaryBorderColor: "#4c8dff" },
+      flowchart: { curve: "basis", nodeSpacing: 45, rankSpacing: 55 },
+      sequence: { actorMargin: 45, mirrorActors: false }
+    });
+  </script>
+</body>
+</html>

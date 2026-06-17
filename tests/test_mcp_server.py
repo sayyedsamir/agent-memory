@@ -11,8 +11,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_memory.mcp_server import _TOOL_DEFINITIONS, _dispatch
-from agent_memory.mcp_toolset import AgentMemoryToolset, PinResult
+from agent_memory.mcp_server import _TOOL_DEFINITIONS
+from agent_memory.mcp_toolset import AgentMemoryToolset, PinResult, dispatch_tool
 
 
 @pytest.fixture
@@ -57,31 +57,31 @@ def test_pin_memory_scope_enum_constrains_values() -> None:
 
 def test_dispatch_search_memory_passes_args(toolset: MagicMock) -> None:
     toolset.search_memory.return_value = []
-    _dispatch(toolset, "search_memory", {"query": "hi", "top_k": 7})
+    dispatch_tool(toolset, "search_memory", {"query": "hi", "top_k": 7})
     toolset.search_memory.assert_called_once_with(query="hi", top_k=7, filters=None)
 
 
 def test_dispatch_search_memory_default_top_k(toolset: MagicMock) -> None:
     toolset.search_memory.return_value = []
-    _dispatch(toolset, "search_memory", {"query": "hi"})
+    dispatch_tool(toolset, "search_memory", {"query": "hi"})
     toolset.search_memory.assert_called_once_with(query="hi", top_k=5, filters=None)
 
 
 def test_dispatch_pin_memory_returns_id_and_namespace(toolset: MagicMock) -> None:
     toolset.pin_memory.return_value = PinResult(memory_id="rec-1", namespace="/pins/...")
-    result = _dispatch(toolset, "pin_memory", {"content": "hi", "tags": ["pref"], "scope": "actor"})
+    result = dispatch_tool(toolset, "pin_memory", {"content": "hi", "tags": ["pref"], "scope": "actor"})
     assert result == {"memory_id": "rec-1", "namespace": "/pins/..."}
     toolset.pin_memory.assert_called_once_with(content="hi", tags=["pref"], scope="actor")
 
 
 def test_dispatch_pin_memory_default_scope(toolset: MagicMock) -> None:
     toolset.pin_memory.return_value = PinResult(memory_id="r", namespace="/n/")
-    _dispatch(toolset, "pin_memory", {"content": "hi"})
+    dispatch_tool(toolset, "pin_memory", {"content": "hi"})
     toolset.pin_memory.assert_called_once_with(content="hi", tags=None, scope="actor")
 
 
 def test_dispatch_update_memory_returns_updated_marker(toolset: MagicMock) -> None:
-    result = _dispatch(toolset, "update_memory", {"memory_id": "rec-1", "content": "new"})
+    result = dispatch_tool(toolset, "update_memory", {"memory_id": "rec-1", "content": "new"})
     assert result == {"updated": True}
     toolset.update_memory.assert_called_once_with(
         memory_id="rec-1", content="new", tags=None,
@@ -89,21 +89,21 @@ def test_dispatch_update_memory_returns_updated_marker(toolset: MagicMock) -> No
 
 
 def test_dispatch_delete_memory_returns_deleted_marker(toolset: MagicMock) -> None:
-    result = _dispatch(toolset, "delete_memory", {"memory_id": "rec-bye"})
+    result = dispatch_tool(toolset, "delete_memory", {"memory_id": "rec-bye"})
     assert result == {"deleted": True}
     toolset.delete_memory.assert_called_once_with(memory_id="rec-bye")
 
 
 def test_dispatch_profile_summary_no_args(toolset: MagicMock) -> None:
     toolset.profile_summary.return_value = [{"memory_id": "p1", "text": "..."}]
-    result = _dispatch(toolset, "profile_summary", {})
+    result = dispatch_tool(toolset, "profile_summary", {})
     assert result == [{"memory_id": "p1", "text": "..."}]
     toolset.profile_summary.assert_called_once_with()
 
 
 def test_dispatch_unknown_tool_raises_value_error(toolset: MagicMock) -> None:
     with pytest.raises(ValueError, match="unknown tool"):
-        _dispatch(toolset, "frobnicate", {})
+        dispatch_tool(toolset, "frobnicate", {})
 
 
 # --- build_server smoke ---------------------------------------------------

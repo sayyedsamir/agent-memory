@@ -10,15 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import boto3
-from botocore.config import Config as BotoConfig
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from agent_memory.backend.agentcore import MAX_LIST_RESULTS, AgentCoreClient, json_safe
-from agent_memory.backend.strategies import StrategyMap, discover_strategies
+from agent_memory.backend.types import json_safe
 from agent_memory.config import Config, load_config
 from agent_memory.dashboard.service import ApiError, DashboardService
 from agent_memory.identity import resolve_actor_id
@@ -29,43 +26,29 @@ log = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 DEFAULT_PORT = 7420
-
-# Fail fast on slow/unreachable AWS — avoids freezing the UI event loop.
-_BOTO_CONFIG = BotoConfig(
-    connect_timeout=5,
-    read_timeout=30,
-    retries={"max_attempts": 2, "mode": "standard"},
-)
+MAX_LIST_RESULTS = 100  # dashboard list/audit cap
 
 
 @dataclass(frozen=True)
 class DashboardContext:
-    """Startup-cached state — strategy discovery and default scope run once."""
+    """Startup-cached state — backend client + default scope, resolved once."""
 
     config: Config
     project_root: Path
-    strategies: StrategyMap
     default_actor: str
     default_project: str
-    client: AgentCoreClient
+    client: Any
 
     @classmethod
-    def load(cls, config: Config, *, project_root: Path) -> DashboardContext:
-        client = AgentCoreClient(
-            config,
-            boto_client=boto3.client(
-                "bedrock-agentcore",
-                region_name=config.aws_region,
-                config=_BOTO_CONFIG,
-            ),
-        )
-        strategies = discover_strategies(config)
+    def load(cls, config: Config, *, project_root: Path) -> "DashboardContext":
+        from agent_memory.backend.service_client import MemoryServiceClient
+
+        client = MemoryServiceClient.from_config(config)
         actor = resolve_actor_id(config)
         project = resolve_project_id(config)
         return cls(
             config=config,
             project_root=project_root,
-            strategies=strategies,
             default_actor=actor,
             default_project=project,
             client=client,
@@ -77,7 +60,6 @@ class DashboardContext:
         return DashboardService(
             config=self.config,
             client=self.client,
-            strategies=self.strategies,
             actor_id=actor or self.default_actor,
             project_id=project or self.default_project,
             project_root=self.project_root,

@@ -82,7 +82,7 @@ async function loadOverview() {
   hideAlert();
   const data = await api("/api/overview");
   const spool = data.spool || {};
-  const agentcore = data.agentcore || {};
+  const service = data.service || {};
   const scope = data.scope || {};
 
   renderStats($("#overview-spool dl"), [
@@ -92,9 +92,8 @@ async function loadOverview() {
     ["Size", `${spool.size_bytes} bytes`],
   ]);
   renderStats($("#overview-agentcore dl"), [
-    ["Reachable", agentcore.reachable ? "yes" : "no"],
-    ["Principal", agentcore.principal || "—"],
-    ["Error", agentcore.error || "—"],
+    ["Reachable", service.reachable ? "yes" : "no"],
+    ["Error", service.error || "—"],
   ]);
   renderStats($("#overview-scope dl"), [
     ["Actor", scope.actor_id],
@@ -229,13 +228,10 @@ async function loadSessionDetail(sessionId) {
 async function loadConfig() {
   const data = await api("/api/config");
   renderStats($("#config-details dl"), [
-    ["Memory ARN", data.memory_arn],
-    ["Region", data.aws_region],
+    ["Memory service configured", data.service_url_set ? "yes" : "no"],
+    ["Reasoning chain", (data.reasoning?.provider_chain || []).join(" → ") || "—"],
     ["Actor", data.scope?.actor_id],
     ["Project", data.scope?.project_id],
-    ["Preferences strategy", data.strategies?.preferences || "—"],
-    ["Semantic strategy", data.strategies?.semantic || "—"],
-    ["Summary strategy", data.strategies?.summary || "—"],
     ["Project root", data.project_root],
   ]);
 

@@ -1,4 +1,4 @@
-"""Dashboard backend — thin wrapper over admin, toolset, and AgentCore."""
+"""Dashboard backend — thin wrapper over admin, toolset, and Postgres."""
 
 from __future__ import annotations
 
@@ -9,18 +9,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from agent_memory.admin import (
-    collect_status,
-    parse_duration,
-    query_audit,
-)
-from agent_memory.backend.agentcore import (
-    AgentCoreClient,
-    MemoryRecord,
-    MAX_LIST_RESULTS,
-    json_safe,
-)
-from agent_memory.backend.strategies import StrategyMap, discover_strategies
+from agent_memory.admin import collect_status, parse_duration, query_audit
+from agent_memory.backend.namespace import EventFilter
+from agent_memory.backend.types import MemoryRecord, json_safe
 from agent_memory.config import Config
 from agent_memory.dashboard.audit import (
     AuditEventView,
@@ -46,7 +37,8 @@ from agent_memory.tenancy import resolve_project_id
 
 log = logging.getLogger(__name__)
 
-_MEMORY_KINDS = ("profile", "semantic", "summary", "pins")
+_MEMORY_KINDS = ("profile", "semantic", "summary")
+_DEFAULT_LIST_LIMIT = 100
 
 _HARNESS_MARKER_FILES: dict[str, list[str]] = {
     "claude-code": [".claude/settings.json", ".mcp.json"],
@@ -74,21 +66,23 @@ class ApiError(Exception):
 
 
 class DashboardService:
-    """Per-scope dashboard operations. Reuses MCP toolset for mutations."""
+    """Per-scope dashboard operations. Reuses the MCP toolset for mutations."""
 
     def __init__(
         self,
         *,
         config: Config,
-        client: AgentCoreClient | None = None,
-        strategies: StrategyMap | None = None,
+        client: Any | None = None,
         actor_id: str | None = None,
         project_id: str | None = None,
         project_root: Path | None = None,
     ) -> None:
         self._config = config
-        self._client = client or AgentCoreClient(config)
-        self._strategies = strategies or discover_strategies(config)
+        if client is None:
+            from agent_memory.backend.service_client import MemoryServiceClient
+
+            client = MemoryServiceClient.from_config(config)
+        self._client = client
         self._actor_id = actor_id or resolve_actor_id(config)
         self._project_id = project_id or resolve_project_id(config)
         self._project_root = project_root or Path.cwd()
@@ -102,11 +96,10 @@ class DashboardService:
         *,
         actor_id: str | None = None,
         project_id: str | None = None,
-    ) -> DashboardService:
+    ) -> "DashboardService":
         return DashboardService(
             config=self._config,
             client=self._client,
-            strategies=self._strategies,
             actor_id=actor_id or self._actor_id,
             project_id=project_id or self._project_id,
             project_root=self._project_root,
@@ -116,7 +109,6 @@ class DashboardService:
         return AgentMemoryToolset(
             config=self._config,
             client=self._client,
-            strategies=self._strategies,
             actor_id=self._actor_id,
             project_id=self._project_id,
         )
@@ -127,7 +119,7 @@ class DashboardService:
         spool_path = default_spool_path()
         spool = SpoolStore(spool_path) if spool_path.exists() else None
         try:
-            report = collect_status(self._config, spool=spool)
+            report = collect_status(self._config, spool=spool, client=self._client)
         finally:
             if spool is not None:
                 spool.close()
@@ -136,7 +128,7 @@ class DashboardService:
         return {
             "scope": {"actor_id": self._actor_id, "project_id": self._project_id},
             "spool": report.to_dict()["spool"],
-            "agentcore": report.to_dict()["agentcore"],
+            "service": report.to_dict()["service"],
             "drainer_hint": (
                 "Run `agent-memory drain` to flush pending spool entries."
                 if pending > 0
@@ -161,14 +153,11 @@ class DashboardService:
 
     def configuration(self) -> dict[str, Any]:
         return {
-            "memory_arn": self._config.memory_arn,
-            "aws_region": self._config.aws_region,
-            "scope": {"actor_id": self._actor_id, "project_id": self._project_id},
-            "strategies": {
-                "preferences": self._strategies.preferences,
-                "semantic": self._strategies.semantic,
-                "summary": self._strategies.summary,
+            "service_url_set": bool(self._config.service_url),
+            "reasoning": {
+                "provider_chain": list(self._config.reasoning.provider_chain),
             },
+            "scope": {"actor_id": self._actor_id, "project_id": self._project_id},
             "harnesses": self._harness_status(),
             "project_root": str(self._project_root),
         }
@@ -178,12 +167,10 @@ class DashboardService:
         out: list[dict[str, Any]] = []
         for installer in KNOWN_INSTALLERS:
             paths = _HARNESS_MARKER_FILES.get(installer.name, [])
-            installed = False
-            for rel in paths:
-                data = load_json_or_empty(root / rel)
-                if _json_contains_agent_memory(data):
-                    installed = True
-                    break
+            installed = any(
+                _json_contains_agent_memory(load_json_or_empty(root / rel))
+                for rel in paths
+            )
             out.append(
                 {
                     "name": installer.name,
@@ -205,32 +192,24 @@ class DashboardService:
         if kind not in _MEMORY_KINDS:
             raise ApiError("invalid_kind", f"kind must be one of {_MEMORY_KINDS}")
 
-        top_k = min(max(1, top_k), MAX_LIST_RESULTS)
-
+        top_k = min(max(1, top_k), _DEFAULT_LIST_LIMIT)
         toolset = self._toolset()
         error: ApiError | None = None
         records: list[dict[str, Any]] = []
 
         try:
             if kind == "profile":
-                records = [
-                    _enrich_memory_dict(r) for r in toolset.profile_summary()
-                ]
+                records = [_enrich_memory_dict(r) for r in toolset.profile_summary()]
             elif kind == "semantic":
                 if query and query.strip():
-                    records = toolset.search_memory(query=query, top_k=top_k)
+                    records = [
+                        _enrich_memory_dict(r)
+                        for r in toolset.search_memory(query=query, top_k=top_k)
+                    ]
                 else:
-                    records = self._list_strategy_records(
-                        self._semantic_namespace()
-                    )
+                    records = self._list_typed("semantic", limit=top_k)
             elif kind == "summary":
-                ns = self._summary_namespace()
-                if ns:
-                    records = self._list_strategy_records(ns)
-            elif kind == "pins":
-                records = self._list_path_records(
-                    f"/pins/actor/{self._actor_id}/"
-                )
+                records = self._list_typed("summary", limit=top_k)
         except Exception as exc:
             error = _access_error(exc)
 
@@ -239,6 +218,12 @@ class DashboardService:
             result["error"] = {"code": error.code, "message": error.message}
         return result
 
+    def _list_typed(self, mtype: str, *, limit: int) -> list[dict[str, Any]]:
+        records = self._client.list_memories(
+            actor_id=self._actor_id, type=mtype, project_id=self._project_id, limit=limit
+        )
+        return [_memory_record_dict(r) for r in records]
+
     def pin_memory(
         self,
         *,
@@ -246,9 +231,7 @@ class DashboardService:
         tags: list[str] | None = None,
         scope: str = "actor",
     ) -> dict[str, Any]:
-        result = self._toolset().pin_memory(
-            content=content, tags=tags, scope=scope
-        )
+        result = self._toolset().pin_memory(content=content, tags=tags, scope=scope)
         return {"memory_id": result.memory_id, "namespace": result.namespace}
 
     def update_memory(
@@ -258,9 +241,7 @@ class DashboardService:
         content: str | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        self._toolset().update_memory(
-            memory_id=memory_id, content=content, tags=tags
-        )
+        self._toolset().update_memory(memory_id=memory_id, content=content, tags=tags)
         return {"updated": True, "memory_id": memory_id}
 
     def delete_memory(self, *, memory_id: str) -> dict[str, Any]:
@@ -268,22 +249,8 @@ class DashboardService:
         return {"deleted": True, "memory_id": memory_id}
 
     def injection_preview(self) -> dict[str, Any]:
-        if not self._strategies.preferences:
-            return {
-                "status": "no_strategy",
-                "block": None,
-                "formatted_block": None,
-                "ids": [],
-            }
-        result = profile(
-            actor_id=self._actor_id,
-            strategies=self._strategies,
-            client=self._client,
-        )
-        enriched = [
-            _enrich_memory_dict(r)
-            for r in self._toolset().profile_summary()
-        ]
+        result = profile(actor_id=self._actor_id, client=self._client)
+        enriched = [_enrich_memory_dict(r) for r in self._toolset().profile_summary()]
         formatted = format_remembered_block(enriched) if enriched else None
         return {
             "status": result.status,
@@ -294,52 +261,18 @@ class DashboardService:
             "records": enriched,
         }
 
-    def _semantic_namespace(self) -> str | None:
-        if not self._strategies.semantic:
-            return None
-        return (
-            f"/strategies/{self._strategies.semantic}/actors/{self._actor_id}/"
-        )
-
-    def _summary_namespace(self) -> str | None:
-        if not self._strategies.summary:
-            return None
-        return (
-            f"/strategies/{self._strategies.summary}/actors/{self._actor_id}/"
-        )
-
-    def _list_strategy_records(self, namespace: str | None) -> list[dict[str, Any]]:
-        """List records under a configured strategy namespace (exact match)."""
-        if not namespace:
-            return []
-        records = self._client.list_memory_records(
-            namespace=namespace, max_results=MAX_LIST_RESULTS
-        )
-        return [_memory_record_dict(r) for r in records]
-
-    def _list_path_records(self, namespace_path: str) -> list[dict[str, Any]]:
-        """List records under an arbitrary path prefix (pins, audit-shaped paths)."""
-        records = self._client.list_memory_records(
-            namespace_path=namespace_path, max_results=MAX_LIST_RESULTS
-        )
-        return [_memory_record_dict(r) for r in records]
-
     # --- audit -----------------------------------------------------------
 
     def audit_sessions(
         self,
         *,
         since: str | None = None,
-        limit: int = MAX_LIST_RESULTS,
+        limit: int = _DEFAULT_LIST_LIMIT,
         hide_noise: bool = True,
         min_events: int = 1,
     ) -> dict[str, Any]:
         events, error = self._fetch_audit_events(since=since, limit=limit)
-        sessions = group_sessions(
-            events,
-            hide_noise=hide_noise,
-            min_events=min_events,
-        )
+        sessions = group_sessions(events, hide_noise=hide_noise, min_events=min_events)
         return {
             "sessions": [session_summary_to_dict(s) for s in sessions],
             "total_events": len(events),
@@ -350,14 +283,17 @@ class DashboardService:
         self,
         session_id: str,
         *,
-        limit: int = MAX_LIST_RESULTS,
+        limit: int = _DEFAULT_LIST_LIMIT,
     ) -> dict[str, Any]:
-        """Load full session timeline from its audit namespace (ignores since)."""
-        limit = min(max(1, limit), MAX_LIST_RESULTS)
+        limit = min(max(1, limit), _DEFAULT_LIST_LIMIT)
         try:
-            records = self._client.list_memory_records(
-                namespace_path=self._audit_session_namespace(session_id),
-                max_results=limit,
+            rows = self._client.query_events(
+                EventFilter(
+                    actor_id=self._actor_id,
+                    project_id=self._project_id,
+                    session_id=session_id,
+                ),
+                limit=limit,
             )
         except Exception as exc:
             return {
@@ -365,7 +301,7 @@ class DashboardService:
                 "events": [],
                 "error": _error_dict(_access_error(exc)),
             }
-        events = sort_events([parse_audit_record(r) for r in records])
+        events = sort_events([parse_audit_record(r) for r in rows])
         return {
             "session_id": session_id,
             "events": [audit_event_to_dict(e) for e in events],
@@ -376,13 +312,9 @@ class DashboardService:
         self,
         session_id: str,
         *,
-        limit: int = MAX_LIST_RESULTS,
+        limit: int = _DEFAULT_LIST_LIMIT,
     ) -> list[dict[str, Any]]:
-        detail = self.audit_session(session_id, limit=limit)
-        return detail["events"]
-
-    def _audit_session_namespace(self, session_id: str) -> str:
-        return f"/audit/{self._actor_id}/{self._project_id}/{session_id}/"
+        return self.audit_session(session_id, limit=limit)["events"]
 
     def _fetch_audit_events(
         self,
@@ -398,7 +330,7 @@ class DashboardService:
                 raise ApiError("invalid_since", str(exc)) from exc
 
         try:
-            records = query_audit(
+            rows = query_audit(
                 self._client,
                 actor=self._actor_id,
                 project=self._project_id,
@@ -408,7 +340,7 @@ class DashboardService:
         except Exception as exc:
             return [], _access_error(exc)
 
-        return [parse_audit_record(r) for r in records], None
+        return [parse_audit_record(r) for r in rows], None
 
     # --- spool dead-letter -----------------------------------------------
 
@@ -421,9 +353,7 @@ class DashboardService:
             entries = spool.list_dead_lettered(limit=limit)
         finally:
             spool.close()
-        return {
-            "entries": [_dead_letter_dict(e) for e in entries],
-        }
+        return {"entries": [_dead_letter_dict(e) for e in entries]}
 
 
 def _memory_record_dict(record: MemoryRecord) -> dict[str, Any]:
@@ -453,6 +383,9 @@ def _enrich_memory_dict(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _dead_letter_dict(entry: DeadLetterEntry) -> dict[str, Any]:
+    # Works across streams: audit/extraction payloads are CanonicalEvent dicts;
+    # memory_write payloads are distilled candidates. Read fields generically.
+    p = entry.payload
     return {
         "event_id": entry.event_id,
         "stream": entry.stream,
@@ -460,28 +393,19 @@ def _dead_letter_dict(entry: DeadLetterEntry) -> dict[str, Any]:
         "dead_letter_at": entry.dead_letter_at.isoformat(),
         "attempt_count": entry.attempt_count,
         "last_error": entry.last_error,
-        "event_type": entry.event.event_type,
-        "session_id": str(entry.event.session_id),
-        "actor_id": entry.event.actor_id,
-        "project_id": entry.event.project_id,
+        "event_type": p.get("event_type") or p.get("type"),
+        "session_id": str(p.get("session_id") or ""),
+        "actor_id": p.get("actor_id"),
+        "project_id": p.get("project_id"),
     }
 
 
 def _json_contains_agent_memory(data: dict) -> bool:
-    blob = json.dumps(data)
-    return "agent-memory" in blob
+    return "agent-memory" in json.dumps(data)
 
 
 def _access_error(exc: Exception) -> ApiError:
-    name = type(exc).__name__
-    message = str(exc) or name
-    lowered = message.lower()
-    if "accessdenied" in lowered or "unauthorized" in lowered or "403" in message:
-        return ApiError(
-            "access_denied",
-            f"IAM denied this operation: {message}",
-            status=403,
-        )
+    message = str(exc) or type(exc).__name__
     return ApiError("upstream_error", message, status=502)
 
 
